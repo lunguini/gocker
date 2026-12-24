@@ -19,6 +19,7 @@
 
 - feat: `--network-policy deny` is enforced outside the VM, by host name, with presets, `sandbox allow` and `sandbox network`
 - feat: API keys stay on the Mac; the sandbox sees a placeholder
+- feat: Codex and Gemini sandboxes: `gocker sandbox run codex`, `gocker sandbox run gemini`
 - feat: `sandbox exec`; `sandbox run --detach` keeps the sandbox up and waits for a session
 - change: the VM stops with the last session and resumes with the same command
 - change: agent settings are copied through an allowlist, never mounted

@@ -121,6 +121,9 @@ Run coding agents in a VM of their own, with an enforced network allowlist and y
 # Run Claude Code in a sandbox with access to the current folder
 gocker sandbox run claude ./
 
+# Or Codex, or Gemini
+gocker sandbox run codex ./
+
 # Only allow GitHub and npm (the agent's own API always works)
 gocker sandbox run claude ./ --network-policy deny --allow-host github --allow-host npm
 
@@ -288,7 +291,7 @@ make benchmark      # Performance comparison vs Docker Desktop
 ### Template Images
 
 ```bash
-make template-push-claude   # Build and push Claude sandbox image
+make template-push-claude   # Build and push Claude sandbox image (also: -codex, -gemini)
 make template-push-base     # Build and push gocker-base shared VM image
 make template-push          # Build and push all template images
 ```

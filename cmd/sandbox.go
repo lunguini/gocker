@@ -44,7 +44,7 @@ func newSandboxCmd(eng engine.Runtime) *cli.Command {
 				Action: func(ctx context.Context, cmd *cli.Command) error {
 					agent := cmd.Args().First()
 					if agent == "" {
-						return cli.Exit("requires agent name (e.g., claude, custom)", 1)
+						return cli.Exit("requires an agent: claude, codex, gemini or custom", 1)
 					}
 
 					workspace := cmd.Args().Get(1)

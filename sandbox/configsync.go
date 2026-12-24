@@ -41,9 +41,6 @@ func writeSeed(dir string, opts RunOptions) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil { // the sandbox's user must read it
 		return err
 	}
-	if opts.Agent != "claude" {
-		return nil
-	}
 	home := fsutil.HomeDir()
 	write := func(rel string, data []byte) error {
 		path := filepath.Join(dir, rel)
@@ -51,6 +48,27 @@ func writeSeed(dir string, opts RunOptions) error {
 			return err
 		}
 		return fsutil.WriteFileAtomic(path, data, 0o644)
+	}
+	switch {
+	case opts.Agent == "codex" && opts.SyncConfig:
+		config, _ := os.ReadFile(filepath.Join(home, ".codex", "config.toml"))
+		if err := write(".codex/host-config.toml", filterCodexConfig(config)); err != nil {
+			return err
+		}
+		if data, err := os.ReadFile(filepath.Join(home, ".codex", "AGENTS.md")); err == nil {
+			return write(".codex/AGENTS.md", data)
+		}
+	case opts.Agent == "gemini" && opts.SyncConfig:
+		settings, _ := os.ReadFile(filepath.Join(home, ".gemini", "settings.json"))
+		if err := write(".gemini/host-settings.json", filterGeminiSettings(settings)); err != nil {
+			return err
+		}
+		if data, err := os.ReadFile(filepath.Join(home, ".gemini", "GEMINI.md")); err == nil {
+			return write(".gemini/GEMINI.md", data)
+		}
+	}
+	if opts.Agent != "claude" {
+		return nil
 	}
 	if opts.SyncConfig {
 		if data, err := os.ReadFile(filepath.Join(home, ".claude", "settings.json")); err == nil {
@@ -147,6 +165,41 @@ func filterSettings(data []byte) ([]byte, error) {
 		out["extraKnownMarketplaces"] = markets
 	}
 	return json.MarshalIndent(out, "", "  ")
+}
+
+var copiedCodexSetting = regexp.MustCompile(`^(model|model_reasoning_effort|model_reasoning_summary|model_verbosity|personality)\s*=\s*"[A-Za-z0-9._-]*"\s*$`)
+
+// filterCodexConfig keeps plain preferences from the top of ~/.codex/config.toml.
+func filterCodexConfig(data []byte) []byte {
+	var out strings.Builder
+	for line := range strings.Lines(string(data)) {
+		if strings.HasPrefix(strings.TrimSpace(line), "[") {
+			break // tables hold providers, MCP servers and paths
+		}
+		if copiedCodexSetting.MatchString(strings.TrimSpace(line)) {
+			out.WriteString(strings.TrimSpace(line) + "\n")
+		}
+	}
+	return []byte(out.String())
+}
+
+// filterGeminiSettings keeps the theme, the model and the editing mode.
+func filterGeminiSettings(data []byte) []byte {
+	type settings struct {
+		General struct {
+			VimMode bool `json:"vimMode,omitempty"`
+		} `json:"general,omitzero"`
+		UI struct {
+			Theme string `json:"theme,omitempty"`
+		} `json:"ui,omitzero"`
+		Model struct {
+			Name string `json:"name,omitempty"`
+		} `json:"model,omitzero"`
+	}
+	var s settings
+	_ = json.Unmarshal(data, &s) // comments are allowed there; then nothing is copied
+	out, _ := json.Marshal(s)
+	return out
 }
 
 // filterClaudeState keeps the preferences from ~/.claude.json that spare the

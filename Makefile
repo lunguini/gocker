@@ -5,6 +5,7 @@ DOCKER_REPO := docker.io/adyjay/gocker
 
 .PHONY: agent acceptance resilience build build-linux install test test-integration test-all lint clean smoke benchmark e2e e2e-docker-api e2e-all compat-audit \
 	template-build-claude template-push-claude \
+	template-build-codex template-push-codex template-build-gemini template-push-gemini \
 	template-build-base template-push-base \
 	template-build template-push
 
@@ -55,6 +56,22 @@ template-push-claude: template-build-claude
 	container image push $(DOCKER_REPO):claude-$(VERSION)
 	container image push $(DOCKER_REPO):claude-latest
 
+# --- Codex and Gemini templates ---
+
+NPM_codex  := @openai/codex
+NPM_gemini := @google/gemini-cli
+
+template-build-codex template-build-gemini: template-build-%:
+	container build \
+		--build-arg PACKAGE=$(NPM_$*) \
+		-t $(DOCKER_REPO):$*-$(VERSION) \
+		templates/npm-agent
+	container image tag $(DOCKER_REPO):$*-$(VERSION) $(DOCKER_REPO):$*-latest
+
+template-push-codex template-push-gemini: template-push-%: template-build-%
+	container image push $(DOCKER_REPO):$*-$(VERSION)
+	container image push $(DOCKER_REPO):$*-latest
+
 # --- Base template (shared VM image) ---
 
 template-build-base: build-linux
@@ -71,8 +88,8 @@ template-push-base: template-build-base
 
 # --- All templates ---
 
-template-build: template-build-claude template-build-base
-template-push: template-push-claude template-push-base
+template-build: template-build-claude template-build-codex template-build-gemini template-build-base
+template-push: template-push-claude template-push-codex template-push-gemini template-push-base
 
 smoke: install
 	@bash test/smoke.sh

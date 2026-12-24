@@ -150,7 +150,7 @@ func (m *Manager) Run(ctx context.Context, opts RunOptions) error {
 		}
 		entryCmd = tmpl.EntryCmd
 	} else if opts.Agent != "custom" {
-		return fmt.Errorf("unknown agent %q (available: claude, custom)", opts.Agent)
+		return fmt.Errorf("unknown agent %q (available: claude, codex, gemini, custom)", opts.Agent)
 	}
 
 	if image == "" {

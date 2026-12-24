@@ -12,8 +12,15 @@ on:
   workflow_dispatch: # Manual trigger
 
 jobs:
-  build-claude:
+  build-agents:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { agent: claude, context: templates/claude }
+          - { agent: codex, context: templates/npm-agent, package: "@openai/codex" }
+          - { agent: gemini, context: templates/npm-agent, package: "@google/gemini-cli" }
     steps:
       - uses: actions/checkout@v4
 
@@ -22,12 +29,12 @@ jobs:
         run: |
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             VERSION="${GITHUB_REF#refs/tags/}"
-            TAGS="adyjay/gocker:claude-latest,adyjay/gocker:claude-${VERSION}"
+            TAGS="adyjay/gocker:${{ matrix.agent }}-latest,adyjay/gocker:${{ matrix.agent }}-${VERSION}"
           elif [[ "$GITHUB_REF" == refs/heads/main ]]; then
-            # Bleeding edge — track main, don't touch :claude-latest.
-            TAGS="adyjay/gocker:claude-dev"
+            # Bleeding edge — track main, don't touch :*-latest.
+            TAGS="adyjay/gocker:${{ matrix.agent }}-dev"
           else
-            TAGS="adyjay/gocker:claude-latest"
+            TAGS="adyjay/gocker:${{ matrix.agent }}-latest"
           fi
           echo "tags=$TAGS" >> "$GITHUB_OUTPUT"
 
@@ -43,12 +50,13 @@ jobs:
       - name: Build and push
         uses: docker/build-push-action@v6
         with:
-          context: templates/claude
+          context: ${{ matrix.context }}
+          build-args: PACKAGE=${{ matrix.package }}
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.tags.outputs.tags }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=${{ matrix.agent }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.agent }}
 
   build-base:
     runs-on: ubuntu-latest

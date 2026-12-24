@@ -172,6 +172,11 @@ The user has `docker` aliased to `gocker` on this system. When tools or scripts 
 - Claude Code handles its own auto-updates at startup — the entrypoint only merges settings, no manual update logic
 - Sandboxes get 4GB memory (`-m 4G`) — Claude Code (Node.js) gets OOM-killed with lower defaults
 
+### Codex and Gemini Sandbox Images
+- `:codex-latest` and `:gemini-latest`, both from `templates/npm-agent/Dockerfile` with a different `PACKAGE`
+- `entrypoint.sh` writes the agent's config on first start, from allowlisted preferences (`.codex/host-config.toml`, `.gemini/host-settings.json`)
+- Codex uses a provider of its own (`model_providers.gocker`), as the built-in one insists on WebSockets
+
 ### Gocker-Base Image (Shared VM)
 - Published to `docker.io/adyjay/gocker:base-latest`
 - Dockerfile at `templates/base/Dockerfile` — based on `debian:bookworm-slim`

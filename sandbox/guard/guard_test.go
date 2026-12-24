@@ -251,6 +251,18 @@ func TestInjectorPaths(t *testing.T) {
 			t.Errorf("%s: %v", raw, got)
 		}
 	}
+	for raw, want := range map[string]bool{
+		"/v1beta/models": true, "/v1beta/models/gemini-x.5-pro:streamGenerateContent?alt=sse": true, "/v1beta/models/gemini-x:countTokens": true,
+		"/v1beta/files": false, "/upload/v1beta/files": false, "/v1beta/models/x:batchGenerateContent": false, "/v1beta/models/../files": false, "/v1beta/cachedContents": false,
+	} {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := Injectors[2].allows(u); got != want {
+			t.Errorf("%s: %v", raw, got)
+		}
+	}
 }
 
 func TestLogIsBounded(t *testing.T) {

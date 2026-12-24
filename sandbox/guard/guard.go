@@ -9,9 +9,9 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -32,6 +32,7 @@ type Injector struct {
 	// Paths limits what the key can be used for. Without it a sandbox could,
 	// for one, delete files or read batch results of the key's workspace.
 	Paths  []string
+	models *regexp.Regexp // more paths
 	setKey func(h http.Header, key string)
 }
 
@@ -51,6 +52,7 @@ var Injectors = []Injector{
 		Name: "anthropic", KeyEnv: "ANTHROPIC_API_KEY", URLEnv: "ANTHROPIC_BASE_URL", Port: 8401,
 		Upstream: "https://api.anthropic.com",
 		Paths:    []string{"/v1/messages", "/v1/messages/count_tokens", "/v1/models"},
+		models:   v1Models,
 		setKey: func(h http.Header, key string) {
 			h.Del("Authorization")
 			h.Set("X-Api-Key", key)
@@ -60,9 +62,22 @@ var Injectors = []Injector{
 		Name: "openai", KeyEnv: "OPENAI_API_KEY", URLEnv: "OPENAI_BASE_URL", Port: 8402, Path: "/v1",
 		Upstream: "https://api.openai.com",
 		Paths:    []string{"/v1/responses", "/v1/chat/completions", "/v1/models"},
+		models:   v1Models,
 		setKey:   func(h http.Header, key string) { h.Set("Authorization", "Bearer "+key) },
 	},
+	{
+		Name: "gemini", KeyEnv: "GEMINI_API_KEY", URLEnv: "GOOGLE_GEMINI_BASE_URL", Port: 8403,
+		Upstream: "https://generativelanguage.googleapis.com",
+		Paths:    []string{"/v1beta/models"},
+		models:   regexp.MustCompile(`^/v1beta/models/[A-Za-z0-9_-][A-Za-z0-9._-]*(:(generateContent|streamGenerateContent|countTokens|embedContent|batchEmbedContents))?$`),
+		setKey: func(h http.Header, key string) {
+			h.Del("Authorization")
+			h.Set("X-Goog-Api-Key", key)
+		},
+	},
 }
+
+var v1Models = regexp.MustCompile(`^/v1/models/[^/.][^/]*$`)
 
 // URL is the address the sandbox uses for the API.
 func (i Injector) URL() string {
@@ -73,8 +88,7 @@ func (i Injector) allows(u *url.URL) bool {
 	if u.RawPath != "" { // unusual encoding, which the API may read differently
 		return false
 	}
-	model, isModel := strings.CutPrefix(u.Path, "/v1/models/")
-	return slices.Contains(i.Paths, u.Path) || (isModel && !strings.Contains(model, "/") && !strings.HasPrefix(model, "."))
+	return slices.Contains(i.Paths, u.Path) || i.models.MatchString(u.Path)
 }
 
 // Guard serves one sandbox.

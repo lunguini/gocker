@@ -20,6 +20,20 @@ var builtinTemplates = map[string]*AgentTemplate{
 
 		AllowedHosts: []string{"anthropic"},
 	},
+	"codex": {
+		Name:         "codex",
+		Image:        "docker.io/adyjay/gocker:codex-latest",
+		EntryCmd:     []string{"codex", "--dangerously-bypass-approvals-and-sandbox"},
+		EnvVars:      []string{"OPENAI_API_KEY"},
+		AllowedHosts: []string{"openai"},
+	},
+	"gemini": {
+		Name:         "gemini",
+		Image:        "docker.io/adyjay/gocker:gemini-latest",
+		EntryCmd:     []string{"gemini", "--approval-mode=yolo"},
+		EnvVars:      []string{"GEMINI_API_KEY"},
+		AllowedHosts: []string{"gemini"},
+	},
 }
 
 func GetTemplate(agent string) *AgentTemplate {

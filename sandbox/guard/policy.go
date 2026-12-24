@@ -31,6 +31,7 @@ const hostAlias = "host.docker.internal"
 // presets are short names for the hosts common tools need.
 var presets = map[string][]string{
 	"anthropic": {"api.anthropic.com", "claude.ai", "platform.claude.com", "console.anthropic.com"},
+	"gemini":    {"generativelanguage.googleapis.com", "cloudcode-pa.googleapis.com", "oauth2.googleapis.com", "accounts.google.com"},
 	"openai":    {"api.openai.com", "auth.openai.com", "chatgpt.com"},
 	"github":    {"github.com", "github.com:22", "api.github.com", "codeload.github.com", "*.githubusercontent.com"},
 	"npm":       {"registry.npmjs.org", "registry.yarnpkg.com"},

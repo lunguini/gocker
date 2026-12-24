@@ -1,6 +1,7 @@
 # Sandboxes
 
-`gocker sandbox run claude ./` runs a coding agent in a VM of its own. It can read and change the workspace folder, which is
+`gocker sandbox run claude ./` runs a coding agent in a VM of its own: `claude`, `codex`, `gemini`, or any other with
+`custom --image IMAGE`. It can read and change the workspace folder, which is
 mounted at the same path as on the Mac, and nothing else of yours.
 
 ```bash
@@ -24,7 +25,7 @@ With `--network-policy deny` the VM has **no network card**. The only way out le
 by host name, connects, and logs. Nothing the agent does in the VM, even as root, changes those decisions.
 
 - `--allow-host` takes `example.com` (ports 80 and 443), `*.example.com`, `example.com:8443`, `host.docker.internal:3000`
-  (a service on your Mac), or a preset: `anthropic`, `crates`, `debian`, `github`, `go`, `npm`, `openai`, `pypi`.
+  (a service on your Mac), or a preset: `anthropic`, `crates`, `debian`, `gemini`, `github`, `go`, `npm`, `openai`, `pypi`.
 - Programs need no proxy settings: allowed names simply resolve, others do not.
 - Only TCP. Names that resolve to your Mac are always refused; names in your local network only work if named exactly.
 
@@ -33,10 +34,12 @@ reachable too.
 
 ## Keys and settings
 
-- With `ANTHROPIC_API_KEY` set on the Mac, the sandbox sees a placeholder, and the guard adds the real key to requests to the
-  Anthropic API. The key never enters the VM. A key passed with `--env` does.
-- Claude Code's settings and preferences are copied in when the sandbox is created, without hooks, credentials, account data or
-  MCP servers. The sandbox never writes to your own files.
+- With `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `GEMINI_API_KEY` set on the Mac, its agent sees a placeholder, and the guard adds
+  the real key to requests to that API. The key never enters the VM. A key passed with `--env` does.
+- Without a key, sign in inside the sandbox. For Codex, choose the device code: its browser sign-in cannot reach the sandbox.
+- The agent's settings and preferences are copied in when the sandbox is created, without hooks, credentials, account data or
+  MCP servers. For Codex and Gemini these are the model, its options, the theme, and your `AGENTS.md` or `GEMINI.md`. The
+  sandbox never writes to your own files.
 - `sandbox.syncClaudeSession: true` shares session transcripts, so `/resume` works on both sides. It is off by default, because
   the agent could then edit transcripts that Claude Code on your Mac later resumes.
 

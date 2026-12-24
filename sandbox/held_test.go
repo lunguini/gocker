@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -119,6 +120,45 @@ func TestHeld_BackgroundStaysUpUntilStopped(t *testing.T) {
 	// Used again without --detach, it stops with the session.
 	if _ = m.Run(context.Background(), opts); rt.stops != 2 {
 		t.Errorf("stopped %d times", rt.stops)
+	}
+}
+
+func TestOtherAgentsSeedNoSecrets(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	for name, data := range map[string]string{
+		".codex/config.toml":    "model = \"gpt-x\"\nnotify = [\"/Users/me/x\"]\nmodel_instructions_file = \"/Users/me/s\"\n[mcp_servers.a.env]\nmodel = \"secret\"\n",
+		".codex/auth.json":      "secret",
+		".gemini/settings.json": `{"ui":{"theme":"Dracula"},"mcpServers":{"a":{"env":{"K":"secret"}}},"model":{"name":"m"}}`,
+		".gemini/GEMINI.md":     "be brief",
+	} {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(home, name)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(home, name), []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for agent, want := range map[string]map[string]string{
+		"codex":  {".codex/host-config.toml": "model = \"gpt-x\"\n"},
+		"gemini": {".gemini/host-settings.json": `{"ui":{"theme":"Dracula"},"model":{"name":"m"}}`, ".gemini/GEMINI.md": "be brief"},
+	} {
+		dir := t.TempDir()
+		if err := writeSeed(dir, RunOptions{Agent: agent, SyncConfig: true}); err != nil {
+			t.Fatal(err)
+		}
+		got := map[string]string{}
+		_ = filepath.WalkDir(dir, func(path string, d os.DirEntry, _ error) error {
+			if !d.IsDir() {
+				data, _ := os.ReadFile(path)
+				rel, _ := filepath.Rel(dir, path)
+				got[rel] = string(data)
+			}
+			return nil
+		})
+		if !maps.Equal(got, want) {
+			t.Errorf("%s: got %q", agent, got)
+		}
 	}
 }
 
