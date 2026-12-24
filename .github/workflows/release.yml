@@ -77,16 +77,19 @@ jobs:
             echo "" >> CHANGELOG.md
           done
 
-      - name: Commit CHANGELOG.md
+      # main only takes changes that passed the checks, also from here. A pull
+      # request opened by this workflow would not start them, so a person does.
+      - name: Push CHANGELOG.md to a branch
         if: ${{ !contains(github.ref_name, '-') }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          # Save generated changelog, checkout main, then restore it
+          branch="changelog/${GITHUB_REF_NAME}"
           cp CHANGELOG.md /tmp/CHANGELOG.md
-          git checkout main
+          git checkout -f -B "$branch" origin/main
           cp /tmp/CHANGELOG.md CHANGELOG.md
           git add CHANGELOG.md
           git diff --cached --quiet && exit 0
           git commit -m "docs: update CHANGELOG.md for ${GITHUB_REF_NAME}"
-          git push origin main
+          git push --force origin "$branch"
+          echo "Open a pull request: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/compare/main...${branch}?expand=1" >> "$GITHUB_STEP_SUMMARY"
