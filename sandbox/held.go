@@ -24,21 +24,43 @@ import (
 
 const helper = "/gocker/vmagent" // in the VM
 
-// checkWorkspace refuses folders that contain gocker's own state: an agent
-// could then rewrite its network policy. That is the home folder and above.
+// private folders in the home folder, which no agent should be given. With
+// ~/.gocker it could rewrite its own network policy.
+var private = []string{".gocker", ".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".claude", ".config/gcloud", ".config/gh", "Library"}
+
+// checkWorkspace refuses private folders, what is in them and what contains
+// them, such as the home folder. It compares files, not names: the Mac's file
+// system ignores case.
 func checkWorkspace(dir string) error {
 	home := fsutil.HomeDir()
-	if real, err := filepath.EvalSymlinks(home); err == nil {
-		home = real
-	}
-	if real, err := filepath.EvalSymlinks(dir); err == nil {
-		dir = real
-	}
-	own := filepath.Join(home, ".gocker")
-	if dir == "/" || own == dir || strings.HasPrefix(own, dir+"/") || strings.HasPrefix(dir, own+"/") {
-		return fmt.Errorf("%s contains your home folder's settings and keys; choose a project folder as workspace", dir)
+	for _, p := range append([]string{""}, private...) {
+		p = filepath.Join(home, p)
+		if contains(dir, p) || (p != home && contains(p, dir)) {
+			return fmt.Errorf("a sandbox with %s as workspace could read or change %s; choose a project folder", dir, p)
+		}
 	}
 	return nil
+}
+
+// contains reports whether path is dir or lies in it.
+func contains(dir, path string) bool {
+	d, err := os.Stat(dir)
+	if err != nil {
+		return false
+	}
+	if real, err := filepath.EvalSymlinks(path); err == nil {
+		path = real
+	}
+	for {
+		if p, err := os.Stat(path); err == nil && os.SameFile(d, p) {
+			return true
+		}
+		parent := filepath.Dir(path)
+		if parent == path {
+			return false
+		}
+		path = parent
+	}
 }
 
 // create makes a new sandbox and runs its agent.
@@ -73,6 +95,9 @@ func (m *Manager) create(ctx context.Context, opts RunOptions, tmpl *AgentTempla
 		NetworkPolicy: opts.NetworkPolicy,
 		AllowedHosts:  hosts,
 		Guarded:       opts.NetworkPolicy == "deny" || len(keys) > 0,
+	}
+	for name := range keys {
+		state.Injected = append(state.Injected, name)
 	}
 	if !opts.Detach {
 		state.Command = command
@@ -233,31 +258,62 @@ func parseImageCommand(inspect []byte) (entry, cmd []string, err error) {
 	return nil, nil, errors.New("the image has no linux/arm64 variant")
 }
 
-// session runs the agent in a running sandbox and stops the sandbox when the
-// last session ends, which frees its memory.
+// session runs the agent, starting the sandbox if necessary, and stops the
+// sandbox when the last session ends, which frees its memory.
 func (m *Manager) session(ctx context.Context, state *SandboxState) error {
-	if err := m.startGuard(state); err != nil {
-		return err
-	}
 	end, err := beginSession(state.Name)
 	if err != nil {
 		return err
 	}
+	// Checked again now that nobody can stop it any more.
+	switch status, err := m.resolveStatus(ctx, state.ContainerID); {
+	case err != nil:
+		return err
+	case status != "running":
+		if err := m.eng.ContainerStart(ctx, state.ContainerID); err != nil {
+			return fmt.Errorf("starting the sandbox: %w", err)
+		}
+		_ = UpdateState(state.Name, func(s *SandboxState) { s.Status = "running" })
+	}
+	if err := m.startGuard(state); err != nil {
+		return err
+	}
+	for _, name := range missingKeys(state) {
+		fmt.Fprintf(os.Stderr, "Warning: %s is not set, so the agent cannot use the %s API. It was set when the sandbox was created.\n", keyEnv(name), name)
+	}
 	command := append([]string{helper, "enter"}, waitFlag(state)...)
 	command = append(append(command, "--"), state.Command...)
 	runErr := m.eng.ContainerExec(ctx, state.ContainerID, engine.ExecOptions{Interactive: true, TTY: termx.StdinIsTTY()}, command)
-	if end() {
-		if err := m.Stop(context.WithoutCancel(ctx), state.Name); err != nil {
-			fmt.Fprintf(os.Stderr, "Warning: stopping the sandbox: %v\n", err)
-		}
+	err = end(func() error { return m.Stop(context.WithoutCancel(ctx), state.Name) })
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Warning: stopping the sandbox: %v\n", err)
 	}
 	fmt.Fprintf(os.Stderr, "Sandbox %q was kept. Run the same command to continue, or 'gocker sandbox rm %s' to delete it.\n", state.Name, state.Name)
 	return runErr
 }
 
+func keyEnv(injector string) string {
+	for _, in := range guard.Injectors {
+		if in.Name == injector {
+			return in.KeyEnv
+		}
+	}
+	return ""
+}
+
+func missingKeys(s *SandboxState) (names []string) {
+	for _, n := range s.Injected {
+		if os.Getenv(keyEnv(n)) == "" {
+			names = append(names, n)
+		}
+	}
+	return names
+}
+
 // beginSession counts sessions with a shared file lock, which the system
-// releases even if gocker is killed. end reports whether it was the last.
-func beginSession(name string) (end func() bool, err error) {
+// releases even if gocker is killed. end runs last if no other session is
+// left; new ones wait until it is done.
+func beginSession(name string) (end func(last func() error) error, err error) {
 	if err := os.MkdirAll(filesDir(name), 0o700); err != nil {
 		return nil, err
 	}
@@ -269,9 +325,12 @@ func beginSession(name string) (end func() bool, err error) {
 		_ = f.Close()
 		return nil, err
 	}
-	return func() bool {
+	return func(last func() error) error {
 		defer func() { _ = f.Close() }()
-		return syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) == nil
+		if syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+			return nil
+		}
+		return last()
 	}, nil
 }
 
@@ -283,6 +342,10 @@ func (m *Manager) startGuard(state *SandboxState) error {
 	if !state.Guarded {
 		return nil
 	}
+	return m.spawn(state)
+}
+
+func spawnGuard(state *SandboxState) error {
 	exe, err := os.Executable()
 	if err != nil {
 		return err
@@ -290,7 +353,8 @@ func (m *Manager) startGuard(state *SandboxState) error {
 	if err := os.MkdirAll(filesDir(state.Name), 0o700); err != nil {
 		return err
 	}
-	out, err := os.OpenFile(networkLog(state.Name), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	// Only for a crash of the guard itself; it opens the network log.
+	out, err := os.Create(filepath.Join(filesDir(state.Name), "guard.err"))
 	if err != nil {
 		return err
 	}
@@ -322,13 +386,18 @@ func (m *Manager) Guard(ctx context.Context, name string) error {
 		return err
 	}
 	defer func() { _ = lock.Close() }()
-	if syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
-		return nil // already guarded
+	// A guard whose sandbox was just stopped takes a moment to leave.
+	for try := 0; syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil; try++ {
+		if try == 30 {
+			return nil // already guarded
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
-
-	logf := func(format string, args ...any) {
-		fmt.Printf(time.Now().Format("2006-01-02 15:04:05 ")+format+"\n", args...)
+	log, err := guard.OpenLog(networkLog(name))
+	if err != nil {
+		return err
 	}
+	fromVM := func(format string, args ...any) { log.Printf("VM: %s", guard.Clean(fmt.Sprintf(format, args...))) }
 	current := func() []string {
 		if s, err := LoadState(name); err == nil && s.NetworkPolicy == "deny" {
 			return s.AllowedHosts
@@ -336,12 +405,15 @@ func (m *Manager) Guard(ctx context.Context, name string) error {
 		return nil
 	}
 	g := &guard.Guard{
-		Keys: hostKeys(GetTemplate(state.Agent), nil),
-		Log:  logf,
+		Keys: map[string]string{},
+		Log:  log.Printf,
 		Rules: func() []guard.Rule {
 			rules, _ := guard.ParseRules(current()) // validated when saved
 			return rules
 		},
+	}
+	for _, name := range state.Injected {
+		g.Keys[name] = os.Getenv(keyEnv(name))
 	}
 	command := []string{"exec", "-i", "-u", "0", state.ContainerID, helper, "guard"}
 	if state.NetworkPolicy == "deny" {
@@ -361,11 +433,16 @@ func (m *Manager) Guard(ctx context.Context, name string) error {
 	for ctx.Err() == nil {
 		hosts := current()
 		dialCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		sess, err := mux.Start(dialCtx, exec.Command(m.eng.BinaryPath(), command...), g.Handle, logf)
+		sess, err := mux.Start(dialCtx, exec.Command(m.eng.BinaryPath(), command...), g.Handle, fromVM)
 		cancel()
 		if err == nil {
-			failures = 0
+			began := time.Now()
 			watchSession(ctx, sess, func() bool { return !slices.Equal(hosts, current()) })
+			if time.Since(began) > 10*time.Second || !slices.Equal(hosts, current()) {
+				failures = 0
+				continue // to the next link, or to find the sandbox stopped
+			}
+			err = errors.New("the link ended early")
 		}
 		status, serr := m.resolveStatus(ctx, state.ContainerID)
 		if serr == nil && status != "running" {
@@ -373,7 +450,8 @@ func (m *Manager) Guard(ctx context.Context, name string) error {
 		}
 		if err != nil {
 			if failures++; failures > 20 {
-				return fmt.Errorf("cannot reach the sandbox: %w", err)
+				log.Printf("giving up, the sandbox has no network: %s", guard.Clean(err.Error()))
+				return err
 			}
 			time.Sleep(500 * time.Millisecond)
 		}
@@ -430,10 +508,7 @@ func (m *Manager) Allow(name string, hosts []string) error {
 // The policy is fixed at creation; ignoring another one would leave the user
 // with less protection than asked for.
 func (m *Manager) applyNetworkOptions(s *SandboxState, opts RunOptions) error {
-	have := s.NetworkPolicy
-	if have == "" {
-		have = "allow"
-	}
+	have := s.policy()
 	if opts.PolicySet && opts.NetworkPolicy != have {
 		return fmt.Errorf("sandbox %q was created with --network-policy %s; remove it with 'gocker sandbox rm %s' or pass --name for a second one", s.Name, have, s.Name)
 	}
@@ -456,4 +531,11 @@ func (m *Manager) NetworkLog(name string) (string, error) {
 		return "", nil
 	}
 	return string(data), err
+}
+
+func (s *SandboxState) policy() string {
+	if s.NetworkPolicy == "" {
+		return "allow"
+	}
+	return s.NetworkPolicy
 }

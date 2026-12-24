@@ -102,10 +102,12 @@ func TestHeld_SecondSessionKeepsVM(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if first() {
+	stopped := 0
+	stop := func() error { stopped++; return nil }
+	if _ = first(stop); stopped != 0 {
 		t.Error("the first session ended the sandbox under the second")
 	}
-	if !second() {
+	if _ = second(stop); stopped != 1 {
 		t.Error("the last session did not end the sandbox")
 	}
 }
@@ -157,15 +159,71 @@ func TestCheckWorkspace(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	project := filepath.Join(home, "app")
-	for _, d := range []string{project, filepath.Join(home, ".gocker", "x")} {
+	for _, d := range []string{project, filepath.Join(home, ".gocker", "x"), filepath.Join(home, ".ssh")} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
-	for dir, ok := range map[string]bool{project: true, home: false, filepath.Dir(home): false, "/": false, filepath.Join(home, ".gocker"): false, filepath.Join(home, ".gocker", "x"): false} {
+	for dir, ok := range map[string]bool{project: true, home: false, filepath.Dir(home): false, "/": false, filepath.Join(home, ".gocker"): false, filepath.Join(home, ".gocker", "x"): false, filepath.Join(home, ".ssh"): false} {
 		if err := checkWorkspace(dir); (err == nil) != ok {
 			t.Errorf("%s: %v", dir, err)
 		}
+	}
+}
+
+func TestCheckWorkspace_IgnoresCase(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "me")
+	if err := os.MkdirAll(filepath.Join(home, ".gocker"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	other := filepath.Join(filepath.Dir(home), "ME")
+	if _, err := os.Stat(other); err != nil {
+		t.Skip("file system is case-sensitive")
+	}
+	if checkWorkspace(other) == nil {
+		t.Error("the home folder was accepted in another spelling")
+	}
+}
+
+func TestStateNamesDifferInMoreThanCase(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	_ = SaveState(&SandboxState{Name: "foo", Workspace: "/a"})
+	if _, err := os.Stat(statePath("Foo")); err != nil {
+		t.Skip("file system is case-sensitive")
+	}
+	opts := RunOptions{Name: "Foo", Agent: "custom", Workspace: t.TempDir(), ImageOverride: "img"}
+	if err := (&Manager{eng: newHeldRuntime(), held: true}).Run(context.Background(), opts); err == nil {
+		t.Error("Foo took over foo's state")
+	}
+	if s, err := LoadState("foo"); err != nil || s.Workspace != "/a" {
+		t.Errorf("foo is gone: %+v, %v", s, err)
+	}
+}
+
+// Prune relies on this list to spare sandboxes.
+func TestListStatesReportsUnreadable(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	_ = SaveState(&SandboxState{Name: "good"})
+	_ = os.WriteFile(statePath("bad"), []byte("{"), 0o600)
+	if states, err := ListStates(); err == nil || len(states) != 1 {
+		t.Errorf("got %d states, %v", len(states), err)
+	}
+}
+
+// The container vanished; without flags, the new one must be as locked down.
+func TestHeld_RecreateKeepsPolicy(t *testing.T) {
+	skipWithoutHelper(t)
+	opts, rt := heldOpts(t), newHeldRuntime()
+	opts.Detach, opts.AllowedHosts = true, []string{"new.com"}
+	_ = SaveState(&SandboxState{Name: "s", ContainerID: "s", Workspace: opts.Workspace, NetworkPolicy: "deny", AllowedHosts: []string{"example.com"}})
+	m := &Manager{eng: rt, held: true, spawn: func(*SandboxState) error { return nil }}
+	if err := m.Run(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+	s, err := LoadState("s")
+	if err != nil || s.NetworkPolicy != "deny" || !slices.Equal(s.AllowedHosts, []string{"example.com", "new.com"}) || !slices.Contains(rt.run, "none") {
+		t.Errorf("state %+v, %v, run %v", s, err, rt.run)
 	}
 }
 
@@ -174,7 +232,9 @@ func TestSeedHoldsNoSecrets(t *testing.T) {
 	t.Setenv("HOME", home)
 	_ = os.MkdirAll(filepath.Join(home, ".claude"), 0o755)
 	_ = os.WriteFile(filepath.Join(home, ".claude.json"), []byte(`{"theme":"dark","oauthAccount":{"x":"SECRET"},"mcpServers":{"a":{"env":{"T":"SECRET"}}},"projects":{"/other":{"history":["SECRET"]}}}`), 0o600)
-	_ = os.WriteFile(filepath.Join(home, ".claude", "settings.json"), []byte(`{"model":"opus","hooks":{"a":"SECRET"},"apiKeyHelper":"SECRET","env":{"MY_TOKEN":"SECRET","EDITOR":"vi"}}`), 0o600)
+	_ = os.WriteFile(filepath.Join(home, ".claude", "settings.json"), []byte(`{"model":"opus","hooks":{"a":"SECRET"},"apiKeyHelper":"SECRET",
+		"env":{"MY_TOKEN":"SECRET","EDITOR":"vi","ANTHROPIC_CUSTOM_HEADERS":"SECRET","HTTPS_PROXY":"http://u:SECRET@p","DATABASE_URL":"SECRET","ANTHROPIC_AUTH_TOKEN":"SECRET"},
+		"extraKnownMarketplaces":{"a":{"source":{"source":"url","url":"https://x.io/m.json","headers":{"Authorization":"SECRET"}}},"b":{"source":{"source":"git","url":"https://u:SECRET@x.io/r"}}}}`), 0o600)
 
 	dir := filepath.Join(t.TempDir(), "seed")
 	if err := writeSeed(dir, RunOptions{Agent: "claude", Workspace: "/ws", SyncConfig: true, SyncState: true}); err != nil {
@@ -191,7 +251,7 @@ func TestSeedHoldsNoSecrets(t *testing.T) {
 	if strings.Contains(all, "SECRET") {
 		t.Errorf("secret copied:\n%s", all)
 	}
-	for _, want := range []string{`"theme": "dark"`, `"model": "opus"`, `"EDITOR": "vi"`} {
+	for _, want := range []string{`"theme": "dark"`, `"model": "opus"`, `"EDITOR": "vi"`, `https://x.io/m.json`} {
 		if !strings.Contains(all, want) {
 			t.Errorf("missing %s", want)
 		}

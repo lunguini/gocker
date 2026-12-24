@@ -55,6 +55,17 @@ func newSandboxCmd(eng engine.Runtime) *cli.Command {
 						}
 					}
 					workspace, _ = filepath.Abs(workspace)
+					// An agent with access to the parent folder may have put the
+					// link there.
+					if st, err := os.Lstat(workspace); err == nil && st.Mode()&os.ModeSymlink != 0 {
+						target, err := filepath.EvalSymlinks(workspace)
+						if err != nil {
+							return err
+						}
+						if err := confirm(fmt.Sprintf("%s is a link. The sandbox will get full access to %s.", workspace, target)); err != nil {
+							return err
+						}
+					}
 					if real, err := filepath.EvalSymlinks(workspace); err == nil {
 						workspace = real
 					} else {
@@ -109,8 +120,11 @@ func newSandboxCmd(eng engine.Runtime) *cli.Command {
 					// than trusting last-known state, which goes stale if a
 					// sandbox exits/crashes outside gocker's control.
 					sandboxes, err := mgr.ListLive(ctx)
-					if err != nil {
+					if err != nil && len(sandboxes) == 0 {
 						return err
+					}
+					if err != nil {
+						fmt.Fprintf(os.Stderr, "Warning: %v\n", err)
 					}
 					if cmd.Root().String("format") == "json" {
 						return format.JSON(os.Stdout, sandboxes)

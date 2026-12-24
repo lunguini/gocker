@@ -24,7 +24,7 @@ done
 
 # 2. Wait for orchestrator to finish its flow (marker file appears in volume).
 log_info "waiting for orchestrator to complete its flow..."
-if retry_exec 180 "$PROJECT" orchestrator -- test -f /backup/DONE; then
+if retry_exec 180 "$PROJECT" orchestrator test -f /backup/DONE; then
     log_pass "orchestrator finished (DONE marker present)"
 else
     log_fail "orchestrator did not finish within 180s"
@@ -32,7 +32,7 @@ else
 fi
 
 # 3. Answer file in the backup volume contains the value from db.
-if RETRY_MATCH='^42$' retry_exec_capture 10 "$PROJECT" orchestrator -- cat /backup/answer.txt >/dev/null; then
+if RETRY_MATCH='^42$' retry_exec_capture 10 "$PROJECT" orchestrator cat /backup/answer.txt >/dev/null; then
     log_pass "backup volume contains the correct value from db (42)"
 else
     log_fail "backup volume missing or wrong value"
@@ -40,7 +40,7 @@ else
 fi
 
 # 4. Cache service has the value (data flow ended in redis).
-if RETRY_MATCH='^42$' retry_exec_capture 10 "$PROJECT" orchestrator -- redis-cli -h cache GET answer >/dev/null; then
+if RETRY_MATCH='^42$' retry_exec_capture 10 "$PROJECT" orchestrator redis-cli -h cache GET answer >/dev/null; then
     log_pass "cache has answer=42 (end-to-end data flow)"
 else
     log_fail "cache does not have expected value"

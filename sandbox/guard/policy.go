@@ -117,6 +117,11 @@ func (r Rule) matches(host string) bool {
 // names it exactly.
 func allowedPorts(rules []Rule, host string) (ports []int, exact bool) {
 	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	// Not only tidiness: "::ffff:1.2.3.4%x.example.com" ends like a name below
+	// example.com, and is an address to Go's resolver.
+	if !validHost(host) {
+		return nil, false
+	}
 	for _, r := range rules {
 		if !r.matches(host) {
 			continue

@@ -38,6 +38,8 @@ type Manager struct {
 	// held sandboxes keep running between agent sessions and can be guarded.
 	// That needs the helper program for Apple's VMs.
 	held bool
+	// spawn starts a guard process; tests replace it.
+	spawn func(*SandboxState) error
 }
 
 type RunOptions struct {
@@ -60,7 +62,7 @@ type RunOptions struct {
 }
 
 func NewManager(eng engine.Runtime) *Manager {
-	return &Manager{eng: eng, held: runtime.GOOS == "darwin"}
+	return &Manager{eng: eng, held: runtime.GOOS == "darwin", spawn: spawnGuard}
 }
 
 func (m *Manager) Run(ctx context.Context, opts RunOptions) error {
@@ -85,6 +87,9 @@ func (m *Manager) Run(ctx context.Context, opts RunOptions) error {
 		if err := m.applyNetworkOptions(existing, opts); err != nil {
 			return err
 		}
+		if existing, err = LoadState(opts.Name); err != nil { // with new hosts
+			return err
+		}
 		switch status {
 		case "running":
 			if len(existing.Command) > 0 {
@@ -93,14 +98,14 @@ func (m *Manager) Run(ctx context.Context, opts RunOptions) error {
 			fmt.Printf("Sandbox %q is already running, reattaching...\n", opts.Name)
 			return m.Attach(ctx, opts.Name)
 		case "stopped", "exited", "created": // Apple says stopped, nerdctl the others
+			if len(existing.Command) > 0 {
+				return m.session(ctx, existing)
+			}
 			fmt.Printf("Sandbox %q exists but is stopped, starting...\n", opts.Name)
 			if err := m.eng.ContainerStart(ctx, existing.ContainerID); err != nil {
 				return fmt.Errorf("starting sandbox container: %w", err)
 			}
 			_ = UpdateState(opts.Name, func(s *SandboxState) { s.Status = "running" })
-			if len(existing.Command) > 0 {
-				return m.session(ctx, existing)
-			}
 			if err := m.startGuard(existing); err != nil {
 				return err
 			}
@@ -113,10 +118,17 @@ func (m *Manager) Run(ctx context.Context, opts RunOptions) error {
 				return fmt.Errorf("sandbox %q is being created by another gocker process; try again in a moment", opts.Name)
 			}
 			fmt.Printf("Sandbox %q has stale state, recreating...\n", opts.Name)
-			_ = DeleteState(opts.Name)
+			// Never recreate it with less protection than it had.
+			opts.NetworkPolicy = existing.policy()
+			opts.AllowedHosts = existing.AllowedHosts
+			if err := DeleteState(opts.Name); err != nil {
+				return err
+			}
 		default:
 			return fmt.Errorf("sandbox %q is %s; try again in a moment", opts.Name, status)
 		}
+	} else if !errors.Is(loadErr, os.ErrNotExist) {
+		return loadErr
 	} else if status != "" {
 		// State is saved before the container is created, so a container
 		// without state is not one of ours. Never delete it.
@@ -351,9 +363,6 @@ func (m *Manager) List() ([]*SandboxState, error) {
 // what's displayed.
 func (m *Manager) ListLive(ctx context.Context) ([]*SandboxState, error) {
 	states, err := ListStates()
-	if err != nil {
-		return nil, err
-	}
 	for _, s := range states {
 		if live := m.getContainerStatus(ctx, s.ContainerID); live != "" {
 			s.Status = live
@@ -361,7 +370,7 @@ func (m *Manager) ListLive(ctx context.Context) ([]*SandboxState, error) {
 			s.Status = "gone"
 		}
 	}
-	return states, nil
+	return states, err
 }
 
 func (m *Manager) Stop(ctx context.Context, name string) error {

@@ -42,4 +42,8 @@ reachable too.
 - **The workspace is yours and writable.** An agent can plant code there that you run later: build scripts, git hooks,
   `.git/config`, editor tasks. Review changes before running anything on the Mac.
 - **Allowed hosts can receive data.** Anything the agent can read can be sent to a host you allowed, for instance as a gist.
-- **API access is usable.** The agent cannot read the key, but it can spend money with it.
+  The decision is by host name only: a host on a shared CDN can give access to other sites on the same CDN.
+- **A host you name exactly may be in your local network.** Whoever controls its DNS can point it there. Wildcards cannot.
+- **API access is usable.** The agent cannot read the key, but it can spend money with it. Only the endpoints for messages and
+  models work.
+- **Shared sessions are writable.** With `syncClaudeSession`, the agent can change that project's folder in `~/.claude`.

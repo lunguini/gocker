@@ -9,9 +9,11 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/lunguini/gocker/internal/mux"
@@ -27,7 +29,10 @@ type Injector struct {
 	Port     int    // on InjectIP in the VM
 	Path     string // appended to the local address
 	Upstream string
-	setKey   func(h http.Header, key string)
+	// Paths limits what the key can be used for. Without it a sandbox could,
+	// for one, delete files or read batch results of the key's workspace.
+	Paths  []string
+	setKey func(h http.Header, key string)
 }
 
 const (
@@ -45,6 +50,7 @@ var Injectors = []Injector{
 	{
 		Name: "anthropic", KeyEnv: "ANTHROPIC_API_KEY", URLEnv: "ANTHROPIC_BASE_URL", Port: 8401,
 		Upstream: "https://api.anthropic.com",
+		Paths:    []string{"/v1/messages", "/v1/messages/count_tokens", "/v1/models"},
 		setKey: func(h http.Header, key string) {
 			h.Del("Authorization")
 			h.Set("X-Api-Key", key)
@@ -53,6 +59,7 @@ var Injectors = []Injector{
 	{
 		Name: "openai", KeyEnv: "OPENAI_API_KEY", URLEnv: "OPENAI_BASE_URL", Port: 8402, Path: "/v1",
 		Upstream: "https://api.openai.com",
+		Paths:    []string{"/v1/responses", "/v1/chat/completions", "/v1/models"},
 		setKey:   func(h http.Header, key string) { h.Set("Authorization", "Bearer "+key) },
 	},
 }
@@ -60,6 +67,14 @@ var Injectors = []Injector{
 // URL is the address the sandbox uses for the API.
 func (i Injector) URL() string {
 	return "http://" + net.JoinHostPort(InjectIP, strconv.Itoa(i.Port)) + i.Path
+}
+
+func (i Injector) allows(u *url.URL) bool {
+	if u.RawPath != "" { // unusual encoding, which the API may read differently
+		return false
+	}
+	model, isModel := strings.CutPrefix(u.Path, "/v1/models/")
+	return slices.Contains(i.Paths, u.Path) || (isModel && !strings.Contains(model, "/") && !strings.HasPrefix(model, "."))
 }
 
 // Guard serves one sandbox.
@@ -74,7 +89,12 @@ type Guard struct {
 
 	mu      sync.Mutex
 	proxies map[string]http.Handler
+	active  atomic.Int32
 }
+
+// maxStreams bounds what a hostile sandbox can make the Mac spend: each
+// stream may hold a connection and a few megabytes of buffers.
+const maxStreams = 256
 
 // Resolution answers a "resolve" request of the VM.
 type Resolution struct {
@@ -84,13 +104,17 @@ type Resolution struct {
 // Handle serves a stream from the VM; it is a mux.Handler.
 func (g *Guard) Handle(kind string, t mux.Target, accept func() (mux.Stream, error)) error {
 	if kind != mux.KindEgress {
-		return fmt.Errorf("unsupported stream %q", kind)
+		return errors.New("unsupported stream")
+	}
+	defer g.active.Add(-1)
+	if g.active.Add(1) > maxStreams {
+		return errors.New("too many connections")
 	}
 	switch t.Net {
 	case "resolve":
 		ports, _ := allowedPorts(g.Rules(), t.Addr)
 		if len(ports) == 0 {
-			g.Log("DENY  %s", clean(t.Addr))
+			g.Log("DENY  %s", Clean(t.Addr))
 			return errDenied
 		}
 		s, err := accept()
@@ -104,7 +128,7 @@ func (g *Guard) Handle(kind string, t mux.Target, accept func() (mux.Stream, err
 	case "inject":
 		return g.inject(t.Addr, accept)
 	}
-	return fmt.Errorf("unsupported request %q", t.Net)
+	return errors.New("unsupported request")
 }
 
 func (g *Guard) connect(addr string, accept func() (mux.Stream, error)) error {
@@ -122,10 +146,10 @@ func (g *Guard) connect(addr string, accept func() (mux.Stream, error)) error {
 		if errors.Is(err, errDenied) {
 			verdict = "DENY "
 		}
-		g.Log("%s %s (%v)", verdict, clean(addr), err)
+		g.Log("%s %s (%s)", verdict, Clean(addr), Clean(err.Error()))
 		return err
 	}
-	g.Log("ALLOW %s", clean(addr))
+	g.Log("ALLOW %s", Clean(addr))
 	s, err := accept()
 	if err != nil {
 		_ = c.Close()
@@ -135,8 +159,17 @@ func (g *Guard) connect(addr string, accept func() (mux.Stream, error)) error {
 	return nil
 }
 
-// clean keeps names chosen by the sandbox from forging log lines.
-func clean(s string) string { return strings.Trim(strconv.QuoteToASCII(s), `"`) }
+// Clean makes text from the sandbox safe for the log: it cannot forge lines,
+// send terminal escapes or be arbitrarily long.
+func Clean(s string) string {
+	const limit = 300
+	cut := ""
+	if len(s) > limit {
+		s, cut = s[:limit], "..."
+	}
+	q := strconv.QuoteToASCII(s)
+	return q[1:len(q)-1] + cut
+}
 
 func (g *Guard) inject(name string, accept func() (mux.Stream, error)) error {
 	h, err := g.injector(name)
@@ -173,18 +206,26 @@ func (g *Guard) injector(name string) (http.Handler, error) {
 		if err != nil {
 			return nil, err
 		}
-		h := &httputil.ReverseProxy{
+		proxy := &httputil.ReverseProxy{
 			FlushInterval: -1, // streamed answers
 			Rewrite: func(r *httputil.ProxyRequest) {
 				r.SetURL(up)
 				in.setKey(r.Out.Header, key)
-				g.Log("ALLOW %s API %s %s", in.Name, r.In.Method, clean(r.In.URL.Path))
+				g.Log("ALLOW %s API %s %s", in.Name, r.In.Method, Clean(r.In.URL.Path))
 			},
 			ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
-				g.Log("ERROR %s API (%v)", in.Name, err)
+				g.Log("ERROR %s API (%s)", in.Name, Clean(err.Error()))
 				w.WriteHeader(http.StatusBadGateway)
 			},
 		}
+		h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !in.allows(r.URL) {
+				g.Log("DENY  %s API %s", in.Name, Clean(r.Method+" "+r.URL.Path))
+				http.Error(w, "gocker: this endpoint is not available in the sandbox", http.StatusForbidden)
+				return
+			}
+			proxy.ServeHTTP(w, r)
+		})
 		if g.proxies == nil {
 			g.proxies = map[string]http.Handler{}
 		}

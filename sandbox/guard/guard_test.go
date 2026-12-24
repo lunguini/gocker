@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -40,7 +41,11 @@ func TestAllowedPorts(t *testing.T) {
 		"ssh.dev":             {22},
 		"github.com":          {80, 443, 22},
 		"example.com.evil.io": nil,
-		"":                    nil,
+
+		"::ffff:1.2.3.4%x.wild.org": nil,
+		"1.2.3.4%.wild.org":         nil,
+		"a..wild.org":               nil,
+		"":                          nil,
 	} {
 		if got, _ := allowedPorts(r, host); !slices.Equal(got, want) {
 			t.Errorf("%q: got %v, want %v", host, got, want)
@@ -219,11 +224,57 @@ func TestInjectReplacesKey(t *testing.T) {
 		}
 		body, _ := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
+		if resp, err := client.Get("http://x/v1/files"); err != nil || resp.StatusCode != http.StatusForbidden {
+			t.Errorf("the key works for /v1/files: %v %v", resp, err)
+		} else {
+			_ = resp.Body.Close()
+		}
 		if string(body) != "answer" || got.Get("X-Api-Key") != "sk-real" || got.Get("Authorization") != "" || path != "/v1/messages" {
 			t.Errorf("body %q, headers %v, path %s", body, got, path)
 		}
 	}
 	if u, err := url.Parse(Injectors[1].URL()); err != nil || u.Path != "/v1" {
 		t.Errorf("openai url: %v %v", u, err)
+	}
+}
+
+func TestInjectorPaths(t *testing.T) {
+	for raw, want := range map[string]bool{
+		"/v1/messages?beta=true": true, "/v1/models/claude-x": true, "/v1/messages/count_tokens": true,
+		"/v1/files": false, "/v1/messages/batches": false, "/v1/models/../files": false, "/v1/messages/%2e%2e/files": false, "/v1/models/a%2Fb": false, "/": false,
+	} {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := Injectors[0].allows(u); got != want {
+			t.Errorf("%s: %v", raw, got)
+		}
+	}
+}
+
+func TestLogIsBounded(t *testing.T) {
+	path := t.TempDir() + "/log"
+	l, err := OpenLog(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 5000 {
+		l.Printf("DENY %s", Clean(strings.Repeat("\x1b\n", 100000)))
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || len(data) > 1<<20 {
+		t.Errorf("%d bytes, %v", len(data), err)
+	}
+	if strings.Contains(string(data), "\x1b") {
+		t.Error("escape sequence in the log")
+	}
+}
+
+func TestStreamLimit(t *testing.T) {
+	g := &Guard{Rules: func() []Rule { return nil }, Log: t.Logf}
+	g.active.Store(maxStreams)
+	if err := g.Handle(mux.KindEgress, mux.Target{Net: "resolve", Addr: "a.b"}, nil); err == nil || !strings.Contains(err.Error(), "too many") {
+		t.Errorf("got %v", err)
 	}
 }

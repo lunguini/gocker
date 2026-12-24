@@ -11,7 +11,7 @@ source "$SCRIPT_DIR/../../lib.sh"
 fail_count=0
 
 # 1. Postgres (with pgvector) is ready.
-if retry_exec 120 "$PROJECT" db -- pg_isready -U postgres; then
+if retry_exec 120 "$PROJECT" db pg_isready -U postgres; then
     log_pass "postgres (pgvector) ready"
 else
     log_fail "postgres never became ready"
@@ -19,7 +19,7 @@ else
 fi
 
 # 2. Redis responds to PING.
-if RETRY_MATCH='PONG' retry_exec_capture 60 "$PROJECT" redis -- redis-cli PING >/dev/null; then
+if RETRY_MATCH='PONG' retry_exec_capture 60 "$PROJECT" redis redis-cli PING >/dev/null; then
     log_pass "redis responds"
 else
     log_fail "redis did not respond"

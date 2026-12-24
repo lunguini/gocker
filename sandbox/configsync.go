@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -91,26 +92,61 @@ func seedMounts(dir string) (mounts []ConfigMount, err error) {
 	return mounts, err
 }
 
-var secretName = regexp.MustCompile(`(?i)key|token|secret|passw|credential|auth`)
+// Only settings known to be harmless are copied. Many others can hold a
+// credential, or are commands and paths that only make sense on the Mac.
+var (
+	copiedSettings = []string{
+		"model", "language", "outputStyle", "includeCoAuthoredBy", "attribution", "alwaysThinkingEnabled", "effortLevel",
+		"cleanupPeriodDays", "spinnerTipsEnabled", "autoCompactEnabled", "enabledPlugins",
+	}
+	copiedEnv = regexp.MustCompile(`^(EDITOR|DISABLE_[A-Z_]+|BASH_(DEFAULT|MAX)_[A-Z_]+|MAX_[A-Z_]+|MCP_(TOOL_)?TIMEOUT|ANTHROPIC_([A-Z0-9_]+_)?MODEL|CLAUDE_CODE_(DISABLE|ENABLE|MAX|EFFORT|SUBAGENT)_[A-Z_]+)$`)
+)
 
-// filterSettings drops what is secret, or only makes sense on the Mac, from
-// Claude Code's settings.
 func filterSettings(data []byte) ([]byte, error) {
-	var m map[string]any
-	if err := json.Unmarshal(data, &m); err != nil {
+	var in map[string]any
+	if err := json.Unmarshal(data, &in); err != nil {
 		return nil, err
 	}
-	for _, k := range []string{"hooks", "sandbox", "installedPlugins", "statusLine", "apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "otelHeadersHelper"} {
-		delete(m, k)
-	}
-	if env, ok := m["env"].(map[string]any); ok {
-		for k := range env {
-			if secretName.MatchString(k) {
-				delete(env, k)
-			}
+	out := map[string]any{}
+	for _, k := range copiedSettings {
+		if v, ok := in[k]; ok {
+			out[k] = v
 		}
 	}
-	return json.MarshalIndent(m, "", "  ")
+	env := map[string]any{}
+	all, _ := in["env"].(map[string]any)
+	for k, v := range all {
+		if copiedEnv.MatchString(k) {
+			env[k] = v
+		}
+	}
+	if len(env) > 0 {
+		out["env"] = env
+	}
+	markets := map[string]any{}
+	known, _ := in["extraKnownMarketplaces"].(map[string]any)
+	for name, v := range known {
+		m, _ := v.(map[string]any)
+		src, _ := m["source"].(map[string]any)
+		clean := map[string]any{}
+		for _, k := range []string{"source", "repo", "url", "ref", "path"} {
+			if s, ok := src[k].(string); ok {
+				clean[k] = s
+			}
+		}
+		if raw, ok := clean["url"].(string); ok {
+			if u, err := url.Parse(raw); err != nil || u.User != nil || u.RawQuery != "" {
+				continue // may carry a token
+			}
+		}
+		if len(clean) > 0 {
+			markets[name] = map[string]any{"source": clean}
+		}
+	}
+	if len(markets) > 0 {
+		out["extraKnownMarketplaces"] = markets
+	}
+	return json.MarshalIndent(out, "", "  ")
 }
 
 // filterClaudeState keeps the preferences from ~/.claude.json that spare the

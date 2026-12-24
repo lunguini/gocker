@@ -11,7 +11,7 @@ source "$SCRIPT_DIR/../../lib.sh"
 fail_count=0
 
 # 1. Override env wins on the existing 'server' service.
-src=$(gocker_exec "$PROJECT" server -- printenv SOURCE 2>/dev/null | tr -d '[:space:]')
+src=$(gocker_exec "$PROJECT" server printenv SOURCE 2>/dev/null | tr -d '[:space:]')
 if [ "$src" = "override" ]; then
     log_pass "override value wins (SOURCE=override on server)"
 else
@@ -19,7 +19,7 @@ else
     fail_count=$((fail_count + 1))
 fi
 
-added=$(gocker_exec "$PROJECT" server -- printenv ADDED_BY_OVERRIDE 2>/dev/null | tr -d '[:space:]')
+added=$(gocker_exec "$PROJECT" server printenv ADDED_BY_OVERRIDE 2>/dev/null | tr -d '[:space:]')
 if [ "$added" = "yes" ]; then
     log_pass "new key from override is present on server"
 else
@@ -52,7 +52,7 @@ if [ "${E2E_MODE:-gocker}" = "docker-api" ]; then
     target="${PROJECT}-server-1"
 fi
 if RETRY_MATCH='Welcome to nginx' \
-    retry_exec_capture 30 "$PROJECT" client -- wget -q -O- --timeout=2 "http://$target/" \
+    retry_exec_capture 30 "$PROJECT" client wget -q -O- --timeout=2 "http://$target/" \
     >/dev/null 2>&1; then
     log_pass "client reached server via $target"
 else
@@ -63,7 +63,7 @@ fi
 # Service-name DNS — gocker-compose has it, docker-api doesn't.
 if [ "${E2E_MODE:-gocker}" = "docker-api" ]; then
     if RETRY_MATCH='Welcome to nginx' \
-        retry_exec_capture 5 "$PROJECT" client -- wget -q -O- --timeout=2 http://server/ \
+        retry_exec_capture 5 "$PROJECT" client wget -q -O- --timeout=2 http://server/ \
         >/dev/null 2>&1; then
         log_pass "service-name DNS works in docker-api (regression of nerdctl limitation)"
     else

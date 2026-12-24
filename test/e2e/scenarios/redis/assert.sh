@@ -19,7 +19,7 @@ else
 fi
 
 # 2. PING over compose exec.
-if gocker_exec "$PROJECT" redis -- redis-cli ping 2>/dev/null | grep -q PONG; then
+if gocker_exec "$PROJECT" redis redis-cli ping 2>/dev/null | grep -q PONG; then
     log_pass "redis-cli ping returns PONG"
 else
     log_fail "redis-cli ping did not return PONG"
@@ -27,8 +27,8 @@ else
 fi
 
 # 3. Write a key, restart (compose down+up WITHOUT -v), verify key survives.
-gocker_exec "$PROJECT" redis -- redis-cli SET e2e_key e2e_value >/dev/null
-gocker_exec "$PROJECT" redis -- redis-cli BGREWRITEAOF >/dev/null
+gocker_exec "$PROJECT" redis redis-cli SET e2e_key e2e_value >/dev/null
+gocker_exec "$PROJECT" redis redis-cli BGREWRITEAOF >/dev/null
 # Give the AOF a moment to flush.
 sleep 2
 
@@ -40,7 +40,7 @@ if ! wait_for_healthy "$PROJECT" 60; then
     log_fail "redis did not come back up after restart"
     fail_count=$((fail_count + 1))
 else
-    got=$(gocker_exec "$PROJECT" redis -- redis-cli GET e2e_key 2>/dev/null)
+    got=$(gocker_exec "$PROJECT" redis redis-cli GET e2e_key 2>/dev/null)
     if [ "$got" = "e2e_value" ]; then
         log_pass "volume persists data across compose down/up"
     else

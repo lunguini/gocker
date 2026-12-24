@@ -4,6 +4,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -30,6 +32,8 @@ type SandboxState struct {
 	Command []string `json:"command,omitempty"`
 	// Guarded sandboxes need a guard process while they run.
 	Guarded bool `json:"guarded,omitempty"`
+	// Injected names the APIs whose key the guard adds.
+	Injected []string `json:"injected,omitempty"`
 }
 
 func sandboxDir() string {
@@ -83,11 +87,16 @@ func LoadState(name string) (*SandboxState, error) {
 	}
 	var s SandboxState
 	if err := json.Unmarshal(data, &s); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("reading %s: %w", statePath(name), err)
+	}
+	if s.Name != name { // the Mac's file system ignores case
+		return nil, fmt.Errorf("a sandbox named %q exists; choose a name that differs in more than case", s.Name)
 	}
 	return &s, nil
 }
 
+// ListStates returns all sandboxes. With an error it still returns those it
+// could read; a caller that deletes things must not go on.
 func ListStates() ([]*SandboxState, error) {
 	dir := sandboxDir()
 	entries, err := os.ReadDir(dir)
@@ -98,6 +107,7 @@ func ListStates() ([]*SandboxState, error) {
 		return nil, err
 	}
 	var states []*SandboxState
+	var errs []error
 	for _, e := range entries {
 		if filepath.Ext(e.Name()) != ".json" {
 			continue
@@ -105,11 +115,12 @@ func ListStates() ([]*SandboxState, error) {
 		name := e.Name()[:len(e.Name())-5]
 		s, err := LoadState(name)
 		if err != nil {
+			errs = append(errs, err)
 			continue
 		}
 		states = append(states, s)
 	}
-	return states, nil
+	return states, errors.Join(errs...)
 }
 
 func DeleteState(name string) error {
