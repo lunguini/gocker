@@ -98,11 +98,15 @@ Rules learned the hard way:
 - **A VM that stops answering also hangs Apple's stop/kill/delete.** `VM.kill` ends its `container-runtime-linux` process, matched by exact `--uuid`.
 - **Refused starts must remove `--rm` containers**, or `docker run` waits forever.
 - **Clock corrections need a short round trip** and are skipped if the clock changed meanwhile (Apple's runtime also sets it).
+- **The VM caches file attributes for up to a second.** File events (`watch.go`, `raiseFileEvents`) therefore carry size and mtime, and are raised only once the VM sees that version. They are a chown to the same owner, which leaves the file on the Mac untouched. FSEvents runs in a child process (`daemon watch-files`) because it uses purego.
+- **Killing a VM needs proof of a hang**: repeated timeouts for 90 s or more (longer under load), never an error from the CLI.
+- **Apple's error texts are ambiguous.** `image delete` fails with "content with digest" for a missing image and also after a successful delete if another image is damaged; check existence before and after.
 - **DefaultImage and `engineAPI` change together**; the acceptance test checks it.
 
 ## Sandboxes
 
 - Always a VM of their own. The main process is `vmagent hold`; the agent runs through `container exec`, so sessions come and go. Older sandboxes (no `command` in their state) still have the agent as main process.
+- `--detach` sets `Background`: the VM stays up without a session, and the agent starts with the next `sandbox run`. With `--entrypoint` the command is the main process. `inSession` is the only place that starts and stops held VMs.
 - `--network-policy deny` means no network card. `gocker sandbox guard NAME`, one process per sandbox on the Mac, decides per host name (`sandbox/guard`). **Assume root in the VM is hostile**: validate every name, escape and limit everything logged, bound streams, never trust helper output.
 - Keys are added by the guard (`guard.Injectors`), for listed endpoints only. Never pass a host key into the VM.
 - Host config is copied through allowlists (`filterSettings`, `filterClaudeState`), never mounted.

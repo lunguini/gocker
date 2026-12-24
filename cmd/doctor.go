@@ -103,7 +103,7 @@ func imageListErrors(ctx context.Context, binary string) string {
 	return stderr.String()
 }
 
-var unreadableImageRE = regexp.MustCompile(`(?m)^skipping unreadable image:.*"image": ([^\]\s]+)\]`)
+var unreadableImageRE = regexp.MustCompile(`(?m)^skipping unreadable image:.*"image": ([^\],\s]+)`)
 
 // damagedImages finds the images that Apple's CLI skips because a part of them
 // is missing. They cannot be run, and make deleting other images fail to free
