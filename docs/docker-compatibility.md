@@ -14,14 +14,15 @@ Status of gocker's compatibility with Docker CLI commands and Engine API endpoin
 |---|---|---|
 | `docker run` | yes | `-i`, `-t`, `-d`, `--name`, `-p`, `-v`, `-e`, `--env-file`, `-w`, `-m`, `--rm`, `--network`, `--platform`, `-h`, `-c/--cpus`; TTY-aware (skips `-t` when stdin is not a terminal) |
 | `docker run --restart` | partial | flag accepted with warning; Apple CLI ignores it, nerdctl supports it |
-| `docker run --user` | no | gocker CLI doesn't accept this flag |
+| `docker run --user` | yes | |
 | `docker run --pid/--ipc/--uts` | no | gocker CLI doesn't accept these flags |
 | `docker run --privileged` | no | gocker CLI doesn't accept this flag |
-| `docker run --cap-add/--cap-drop` | no | gocker CLI doesn't accept these flags |
+| `docker run --cap-add/--cap-drop` | yes | |
 | `docker run --device` | no | gocker CLI doesn't accept this flag |
 | `docker run --gpus` | no | gocker CLI doesn't accept this flag |
 | `docker run --label` | no | gocker CLI doesn't accept this flag |
-| `docker run --entrypoint` | no | gocker CLI doesn't accept this flag; sandbox has `--entrypoint` |
+| `docker run --entrypoint` | yes | |
+| `docker run --mount/--tmpfs/--read-only` | yes | |
 | `docker start` | yes | |
 | `docker stop` | yes | |
 | `docker kill` | partial | maps to `ContainerStop` (no signal selection) |
@@ -159,7 +160,7 @@ Status of gocker's compatibility with Docker CLI commands and Engine API endpoin
 | Docker API | gocker | Notes |
 |---|---|---|
 | `GET /containers/json` | yes | `all` query param |
-| `GET /containers/json` filters | no | no filter/limit/size params |
+| `GET /containers/json` filters | partial | label, name, id, status, ancestor; others return 400 |
 | `POST /containers/create` | yes | `name` query param |
 | `GET /containers/{id}/json` | yes | Docker-compatible format; handles Apple CLI array responses |
 | `GET /containers/{id}/top` | no | |
