@@ -4,12 +4,14 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/lunguini/gocker/config"
 	"github.com/lunguini/gocker/engine"
@@ -90,6 +92,29 @@ func checkCLIVersion(versionOutput string) diagCheck {
 	return diagCheck{"Container version", formatCLIVersion(got), statusOK}
 }
 
+// imageListErrors returns what listing the images prints besides the list.
+func imageListErrors(ctx context.Context, binary string) string {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	var stderr strings.Builder
+	cmd := exec.CommandContext(ctx, binary, "image", "list")
+	cmd.Stderr = &stderr
+	_ = cmd.Run()
+	return stderr.String()
+}
+
+var unreadableImageRE = regexp.MustCompile(`(?m)^skipping unreadable image:.*"image": ([^\]\s]+)\]`)
+
+// damagedImages finds the images that Apple's CLI skips because a part of them
+// is missing. They cannot be run, and make deleting other images fail to free
+// their space.
+func damagedImages(listErrors string) (names []string) {
+	for _, m := range unreadableImageRE.FindAllStringSubmatch(listErrors, -1) {
+		names = append(names, m[1])
+	}
+	return names
+}
+
 // parseCLIVersion finds the first X.Y.Z in s.
 func parseCLIVersion(s string) (v [3]int, ok bool) {
 	m := cliVersionRE.FindStringSubmatch(s)
@@ -132,6 +157,9 @@ func gatherDiagnostics(ctx context.Context) []diagCheck {
 		if _, err := os.Stat(path); err == nil {
 			checks = append(checks, diagCheck{"Container binary", fmt.Sprintf("%s (via %s)", path, source), statusOK})
 			checks = append(checks, checkCLIVersion(cliVersionOutput(ctx, path)))
+			if damaged := damagedImages(imageListErrors(ctx, path)); len(damaged) > 0 {
+				checks = append(checks, diagCheck{"Images", "damaged: " + strings.Join(damaged, ", ") + "; pull them again or remove them with 'container image delete'", statusWarn})
+			}
 		} else {
 			checks = append(checks, diagCheck{"Container binary", fmt.Sprintf("%s not found (via %s) — run 'gocker setup' or set runtimeBinary in config", path, source), statusFail})
 		}

@@ -28,3 +28,13 @@ func TestRenderDiagnostics_UnhealthyOnFailure(t *testing.T) {
 		t.Error("a failing check must mark the report unhealthy")
 	}
 }
+
+func TestDamagedImages(t *testing.T) {
+	got := damagedImages(`skipping unreadable image: ["error": notFound: "content with digest sha256:d4e0", "image": docker.io/adyjay/gocker:base-latest]
+some other message
+skipping unreadable image: ["error": notFound: "content with digest sha256:4800", "image": ghcr.io/apple/containerization/vminit:0.26.3]
+`)
+	if len(got) != 2 || got[0] != "docker.io/adyjay/gocker:base-latest" || got[1] != "ghcr.io/apple/containerization/vminit:0.26.3" {
+		t.Errorf("got %q", got)
+	}
+}

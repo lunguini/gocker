@@ -277,10 +277,9 @@ elif [[ "${GOCKER_SMOKE_SKIP_COMPOSE:-0}" == "1" ]]; then
     printf "${YELLOW}  ~ skipped (GOCKER_SMOKE_SKIP_COMPOSE=1)${NC}\n"
 else
 
-# The compose file must live under a VM-mounted workspace dir (/tmp is
-# mounted by default) — macOS mktemp's default /var/folders/... is not
-# visible inside the compose VM, so path translation would fail.
-COMPOSE_DIR=$(mktemp -d /tmp/gocker-smoke-compose-XXXXXX)
+# The compose file must live where the VM can see it. The current directory
+# always is; /tmp and macOS mktemp's default /var/folders/... are not.
+COMPOSE_DIR=$(mktemp -d "$PWD/.smoke-compose-XXXXXX")
 COMPOSE_SVC="${PREFIX}-svc"
 
 cat > "$COMPOSE_DIR/docker-compose.yml" <<EOF
