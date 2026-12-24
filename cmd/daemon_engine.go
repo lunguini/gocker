@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strconv"
@@ -36,7 +37,7 @@ func newEngineDaemonCmd(cfg *config.Config, rt engine.Runtime) *cli.Command {
 				},
 				Action: func(ctx context.Context, cmd *cli.Command) error {
 					if cmd.Bool("foreground") {
-						err := runEngineDaemon(ctx, vm, cmd.Root().Version, cmd.String("socket"))
+						err := runEngineDaemon(ctx, cfg, vm, cmd.Root().Version, cmd.String("socket"))
 						if errors.Is(err, errDaemonRunning) && cmd.Bool("at-login") {
 							return nil // launchd would try again and again
 						}
@@ -93,6 +94,13 @@ func newEngineDaemonCmd(cfg *config.Config, rt engine.Runtime) *cli.Command {
 			},
 			newAutostartCmd(),
 			{
+				Name:   "watch-files",
+				Hidden: true, // child process of the daemon
+				Action: func(_ context.Context, cmd *cli.Command) error {
+					return enginevm.WatchFiles(cmd.Args().Slice(), os.Stdin, os.Stdout)
+				},
+			},
+			{
 				Name:  "vm",
 				Usage: "Manage the VM",
 				Commands: []*cli.Command{
@@ -148,7 +156,7 @@ func newEngineDaemonCmd(cfg *config.Config, rt engine.Runtime) *cli.Command {
 	}
 }
 
-func runEngineDaemon(ctx context.Context, vm *enginevm.VM, version, socket string) error {
+func runEngineDaemon(ctx context.Context, cfg *config.Config, vm *enginevm.VM, version, socket string) error {
 	if socket == "" {
 		socket = socketPath()
 	}
@@ -174,7 +182,17 @@ func runEngineDaemon(ctx context.Context, vm *enginevm.VM, version, socket strin
 	defer cancel()
 	// Containers get the VM's socket when they mount any of these names.
 	sockets := []string{socket, "/var/run/docker.sock", filepath.Join(fsutil.HomeDir(), ".docker", "run", "docker.sock")}
-	return enginevm.NewDaemon(vm, version, sockets).Serve(ctx, l)
+	d := enginevm.NewDaemon(vm, version, sockets)
+	if cfg.SharedVM.FileEvents == nil || *cfg.SharedVM.FileEvents {
+		exe, err := os.Executable()
+		if err != nil {
+			return err
+		}
+		d.WatchFiles(func(dirs []string) *exec.Cmd {
+			return exec.Command(exe, append([]string{"daemon", "watch-files", "--"}, dirs...)...)
+		})
+	}
+	return d.Serve(ctx, l)
 }
 
 var errDaemonRunning = errors.New("the gocker daemon is already running")

@@ -123,7 +123,7 @@ func TestAddressesOfTheMac(t *testing.T) {
 		t.Errorf("before start: %v, want %v", ports, want)
 	}
 
-	var running containerPorts
+	var running runningContainer
 	list, _ := json.Marshal(map[string]any{
 		"Labels": map[string]string{publishLabel: label},
 		"Ports": []map[string]any{

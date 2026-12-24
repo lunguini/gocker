@@ -42,12 +42,12 @@ localhost:8080 ─────────────────────�
 | The Mac from a container | `host.docker.internal`, including services that listen on localhost only |
 | SSH agent | Mount `/run/host-services/ssh-auth.sock`, as with Docker Desktop |
 | Docker socket in a container | `-v /var/run/docker.sock:/var/run/docker.sock` |
+| Reload on change | Programs that watch bind-mounted files are told about changes made on the Mac, as a change of attributes. `sharedVM.fileEvents: false` turns it off |
 | amd64 images | `--platform linux/amd64`, through Rosetta (`softwareupdate --install-rosetta`) |
 | No `docker` CLI on the Mac | `gocker <command>` uses the one in the VM |
 | Engine settings | `~/.gocker/daemon.json` (Docker's format), then `gocker daemon restart --vm` |
 
-Not supported: `--network host` ports on the Mac, and file change events in bind mounts for changes made on the Mac
-(apple/container#141; use your tool's polling mode).
+Not supported: `--network host` ports on the Mac.
 
 ## Commands
 

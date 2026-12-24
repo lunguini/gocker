@@ -101,6 +101,13 @@ func serveHost(kind string, t mux.Target, accept func() (mux.Stream, error)) err
 		}
 		relayUDP(c, s)
 		return nil
+	case mux.KindFiles:
+		s, err := accept()
+		if err != nil {
+			return err
+		}
+		raiseFileEvents(s)
+		return nil
 	case mux.KindControl:
 		s, err := accept()
 		if err != nil {
@@ -135,6 +142,80 @@ func relayUDP(c net.Conn, s mux.Stream) {
 			return
 		}
 	}
+}
+
+// raiseFileEvents makes the kernel report changes that the Mac made in shared
+// folders.
+func raiseFileEvents(s mux.Stream) {
+	defer func() { _ = s.Close() }()
+	changes := make(chan mux.FileChange, 4096)
+	go func() {
+		defer close(changes)
+		dec := json.NewDecoder(s)
+		for {
+			var c mux.FileChange
+			if dec.Decode(&c) != nil {
+				return
+			}
+			changes <- c
+		}
+	}()
+	type pending struct {
+		mux.FileChange
+		since time.Time
+	}
+	// Programs react to an event by reading the file, so it must not come
+	// before the VM sees the new version. The latest change of a path counts.
+	waiting := map[string]pending{}
+	tick := time.NewTicker(30 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case c, ok := <-changes:
+			if !ok {
+				return
+			}
+			if visible(c) {
+				delete(waiting, string(c.Path))
+				raiseFileEvent(string(c.Path))
+			} else {
+				waiting[string(c.Path)] = pending{c, time.Now()}
+			}
+		case <-tick.C:
+			for path, p := range waiting {
+				if visible(p.FileChange) || time.Since(p.since) > 1500*time.Millisecond {
+					delete(waiting, path)
+					raiseFileEvent(path)
+				}
+			}
+		}
+	}
+}
+
+// visible reports whether the VM sees a file as it is on the Mac.
+func visible(c mux.FileChange) bool {
+	var st unix.Stat_t
+	if err := unix.Lstat(string(c.Path), &st); err != nil {
+		return c.Gone
+	}
+	return !c.Gone && st.Size == c.Size && st.Mtim.Nano() == c.Mtime
+}
+
+// raiseFileEvent sets a file's owner to what it already is. Everybody watching
+// the file gets an event, and the file on the Mac stays untouched, down to its
+// timestamps. For a file that is gone, the event is for its folder.
+func raiseFileEvent(path string) {
+	var st unix.Stat_t
+	if unix.Lstat(path, &st) != nil {
+		path = filepath.Dir(path)
+		if unix.Lstat(path, &st) != nil {
+			return
+		}
+	}
+	if st.Mode&(unix.S_ISUID|unix.S_ISGID) != 0 && st.Mode&unix.S_IFMT == unix.S_IFREG {
+		return // changing the owner would clear these
+	}
+	_ = unix.Lchown(path, int(st.Uid), int(st.Gid))
 }
 
 // serveControl answers the host's health probes, see mux.ProbeRequest.

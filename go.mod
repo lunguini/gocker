@@ -7,6 +7,7 @@ toolchain go1.27.5
 require (
 	github.com/docker/docker v26.1.5+incompatible
 	github.com/docker/go-connections v0.7.0
+	github.com/ebitengine/purego v0.11.3
 	github.com/urfave/cli/v3 v3.8.0
 	golang.org/x/crypto v0.62.0
 	golang.org/x/net v0.65.0

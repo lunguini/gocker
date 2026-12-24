@@ -29,6 +29,7 @@ import (
 const (
 	KindDial    = "dial"     // host -> VM: connect to Net/Addr
 	KindUDP     = "udp"      // host -> VM: exchange datagrams with Addr, see WritePacket
+	KindFiles   = "files"    // host -> VM: changed files, one JSON FileChange per line
 	KindControl = "control"  // host -> VM: JSON requests, one per line
 	KindHost    = "host"     // VM -> host: connect to a port on the host's loopback
 	KindSSH     = "ssh-auth" // VM -> host: the user's SSH agent
@@ -248,6 +249,15 @@ func (pipeConn) RemoteAddr() net.Addr             { return pipeAddr{} }
 func (pipeConn) SetDeadline(time.Time) error      { return nil }
 func (pipeConn) SetReadDeadline(time.Time) error  { return nil }
 func (pipeConn) SetWriteDeadline(time.Time) error { return nil }
+
+// FileChange tells the VM about a file that changed on the Mac. The VM caches
+// what it knows of a file for a second, so it is told what to wait for.
+type FileChange struct {
+	Path  []byte `json:"path"` // any bytes, not only UTF-8
+	Gone  bool   `json:"gone,omitempty"`
+	Size  int64  `json:"size,omitempty"`
+	Mtime int64  `json:"mtime,omitempty"` // Unix nanoseconds
+}
 
 // ProbeRequest asks the VM for its state, over a KindControl stream.
 type ProbeRequest struct {

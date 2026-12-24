@@ -47,17 +47,10 @@ func sharedDirs(dirs []string) (out []string) {
 		}
 		dirs[i] = d
 	}
-	slices.Sort(dirs)
-	for _, d := range slices.Compact(dirs) {
-		if st, err := os.Stat(d); err != nil || !st.IsDir() {
-			continue
-		}
-		if n := len(out); n > 0 && strings.HasPrefix(d, out[n-1]+"/") {
-			continue
-		}
-		out = append(out, d)
-	}
-	return out
+	return enginevm.Outermost(slices.DeleteFunc(dirs, func(d string) bool {
+		st, err := os.Stat(d)
+		return err != nil || !st.IsDir()
+	}))
 }
 
 func newEngineVM(cfg *config.Config, rt engine.Runtime) *enginevm.VM {

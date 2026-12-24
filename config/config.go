@@ -60,6 +60,9 @@ type SharedVM struct {
 	// Publish is where ports without an explicit address are published with
 	// Docker Engine: "localhost" (default) or "all" interfaces.
 	Publish string `yaml:"publish,omitempty"`
+	// FileEvents reports changes made on the Mac to programs in containers
+	// that watch bind-mounted files. Default: true.
+	FileEvents *bool `yaml:"fileEvents,omitempty"`
 	// Profile gives a separate VM with its own data, e.g. for tests.
 	Profile string `yaml:"profile,omitempty"`
 }

@@ -173,9 +173,10 @@ func liftAddresses(host map[string]any) map[string]string {
 	return lifted
 }
 
-// containerPorts is the part of a container summary that sync needs.
-type containerPorts struct {
+// runningContainer is the part of a container summary that sync needs.
+type runningContainer struct {
 	Labels map[string]string
+	Mounts []struct{ Type, Source string }
 	Ports  []struct {
 		IP          string
 		PrivatePort int
@@ -184,7 +185,7 @@ type containerPorts struct {
 	}
 }
 
-func (c containerPorts) published() (ports []Port) {
+func (c runningContainer) published() (ports []Port) {
 	lifted := liftedAddresses(c.Labels)
 	for _, p := range c.Ports {
 		if p.PublicPort == 0 {

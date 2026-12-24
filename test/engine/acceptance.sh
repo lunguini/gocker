@@ -73,6 +73,11 @@ part_files() {
   is "/tmp" "$(d run --rm -v "$t:/m" "$IMAGE" cat /m/f)" tmp
   rm -r "$t"
   has "unshared path is refused" "$(d run --rm -v /Library/Fonts:/m "$IMAGE" ls /m 2>&1)" "not shared"
+  d run -d --name acc-ev1 -v "$w:/m" "$IMAGE" inotifyd - /m >/dev/null; sleep 1.5
+  before=$(stat -f '%Fm %Fc %Sp' "$w/ro"); echo x >"$w/changed-on-mac"
+  has "changes on the Mac raise file events" "$(wait_for bash -c "'$GOCKER' logs acc-ev1 2>&1 | grep -q changed-on-mac"; d logs acc-ev1 2>&1 | tr '\n' ' ')" "changed-on-mac"
+  is "and leave other files alone" "$(stat -f '%Fm %Fc %Sp' "$w/ro")" "$before"
+  d rm -f acc-ev1 >/dev/null
   d volume create acc-vol >/dev/null
   d run --rm -v acc-vol:/v "$IMAGE" sh -c 'echo kept >/v/f'
   is "named volume" "$(d run --rm -v acc-vol:/v "$IMAGE" cat /v/f)" kept

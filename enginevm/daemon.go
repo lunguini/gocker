@@ -13,6 +13,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -30,6 +31,7 @@ type Daemon struct {
 	vm      *VM
 	sup     *Supervisor
 	ports   *forwarder
+	files   *fileEvents // nil if turned off
 	proxy   *httputil.ReverseProxy
 	client  *http.Client
 	sockets []string
@@ -105,6 +107,9 @@ func (d *Daemon) Serve(ctx context.Context, l net.Listener) error {
 	}
 	d.sup.Close()
 	d.ports.closeAll()
+	if d.files != nil {
+		d.files.watch(nil)
+	}
 	return err
 }
 
@@ -333,14 +338,23 @@ func (d *Daemon) call(ctx context.Context, method, path string) (body []byte, st
 	return body, resp.StatusCode, err
 }
 
-// syncPorts makes the Mac's listeners match the running containers.
+// WatchFiles turns on file events for bind mounts. command returns the
+// watcher process for the given folders, see the WatchFiles function.
+func (d *Daemon) WatchFiles(command func(dirs []string) *exec.Cmd) {
+	d.files = &fileEvents{command: command, logf: d.vm.logf, open: func() (mux.Stream, error) {
+		return d.openPort(context.Background(), mux.KindFiles, mux.Target{})
+	}}
+}
+
+// syncPorts makes the Mac's listeners and the watched folders match the
+// running containers.
 func (d *Daemon) syncPorts() {
 	d.syncMu.Lock()
 	defer d.syncMu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	data, status, err := d.call(ctx, http.MethodGet, "/containers/json")
-	var list []containerPorts
+	var list []runningContainer
 	if err == nil && status == http.StatusOK {
 		err = json.Unmarshal(data, &list)
 	}
@@ -349,12 +363,21 @@ func (d *Daemon) syncPorts() {
 		return
 	}
 	want := map[Port]bool{}
+	var sources []string
 	for _, c := range list {
+		for _, m := range c.Mounts {
+			if m.Type == "bind" {
+				sources = append(sources, m.Source)
+			}
+		}
 		for _, p := range c.published() {
 			want[p] = true
 		}
 	}
 	d.ports.sync(want)
+	if d.files != nil {
+		d.files.watch(watchedDirs(sources, *d.shares.Load()))
+	}
 }
 
 // onReady follows a new link: ports of containers that were started by a
@@ -379,6 +402,9 @@ func (d *Daemon) onReady(sess *mux.Session) {
 		d.sup.mu.Unlock()
 		if gone {
 			d.ports.closeAll()
+			if d.files != nil {
+				d.files.watch(nil)
+			}
 		}
 	}()
 }
