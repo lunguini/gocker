@@ -68,6 +68,16 @@ func updateContainer(ctx context.Context, eng engine.Runtime, assumeYes bool) er
 		return fmt.Errorf("update failed: %w", installErr)
 	}
 
+	// An update keeps the Linux kernel of the first install; fetch the one this
+	// release was made for. That needs the service, so only do it if it was up.
+	if wasRunning {
+		if err := eng.ExecInteractive(ctx, "system", "kernel", "set", "--recommended"); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: could not install the recommended kernel: %v\n", err)
+		}
+	} else {
+		fmt.Println("To also update the Linux kernel, start the service and run: container system kernel set --recommended")
+	}
+
 	now, _ := parseCLIVersion(cliVersionOutput(ctx, binary))
 	if slices.Compare(now[:], latest[:]) < 0 {
 		return fmt.Errorf("%s still reports %s after the update", binary, formatCLIVersion(now))
