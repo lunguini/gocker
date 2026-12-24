@@ -144,7 +144,7 @@ var errDenied = errors.New("not allowed by the sandbox's network policy")
 func dial(ctx context.Context, rules []Rule, host string, port int) (net.Conn, error) {
 	host = strings.ToLower(strings.TrimSuffix(host, "."))
 	ports, exact := allowedPorts(rules, host)
-	if !slices.Contains(ports, port) {
+	if port < 1 || port > 65535 || !slices.Contains(ports, port) {
 		return nil, errDenied
 	}
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
