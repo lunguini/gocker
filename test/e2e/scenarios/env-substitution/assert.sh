@@ -13,7 +13,7 @@ fail_count=0
 check_env() {
     local key="$1"; local want="$2"
     local got
-    got=$(gocker_exec "$PROJECT" app -- printenv "$key" 2>/dev/null | tr -d '[:space:]')
+    got=$(gocker_exec "$PROJECT" app printenv "$key" 2>/dev/null | tr -d '[:space:]')
     if [ "$got" = "$want" ]; then
         log_pass "$key=$want"
     else

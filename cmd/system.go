@@ -106,6 +106,16 @@ NOT force-delete in-use resources (matching Docker's behavior).`,
 					if cmd.Args().Len() > 0 {
 						return cli.Exit("unexpected arguments: "+strings.Join(cmd.Args().Slice(), " "), 2)
 					}
+					what := "all stopped containers, all unused networks and all dangling images"
+					if cmd.Bool("all") {
+						what = "all stopped containers, all unused networks and ALL unused images"
+					}
+					if cmd.Bool("volumes") {
+						what += ", plus ALL unused volumes, including named ones"
+					}
+					if err := confirmPrune(cmd, what); err != nil {
+						return err
+					}
 					c := pruneStoppedContainers(ctx, eng)
 					n := pruneUnusedNetworks(ctx, eng)
 					i := pruneImages(ctx, eng, cmd.Bool("all"))

@@ -544,8 +544,8 @@ func TestDockerCompat_ContainerCreate_WarnsOnDroppedFields(t *testing.T) {
 	}
 	srv := NewServer(stub, "")
 
-	body := `{"Image":"nginx","User":"1000",` +
-		`"HostConfig":{"Memory":536870912,"CapAdd":["NET_ADMIN"],` +
+	body := `{"Image":"nginx","Healthcheck":{"Test":["CMD","true"]},` +
+		`"HostConfig":{"Memory":536870912,"Privileged":true,` +
 		`"ExtraHosts":["host.docker.internal:host-gateway"],` +
 		`"RestartPolicy":{"Name":"always"}}}`
 	rr := doPOST(t, srv, "/containers/create?name=web", body)
@@ -557,7 +557,7 @@ func TestDockerCompat_ContainerCreate_WarnsOnDroppedFields(t *testing.T) {
 		t.Fatalf("unmarshal: %v", err)
 	}
 	if len(out.Warnings) < 5 {
-		t.Errorf("expected warnings for User, Memory, CapAdd, ExtraHosts, RestartPolicy; got %v", out.Warnings)
+		t.Errorf("expected warnings for Healthcheck, Memory, Privileged, ExtraHosts, RestartPolicy; got %v", out.Warnings)
 	}
 }
 

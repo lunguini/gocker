@@ -15,7 +15,7 @@ func TestIsDevVersion(t *testing.T) {
 		{"v0.7.7-dirty", true},             // dirty worktree
 		{"v0.7.7-14-g2656d4f-dirty", true}, // both
 		{"v0.7.7-rc.1", true},              // pre-release not a clean tag
-		{"0.7.7", true},                    // missing leading v
+		{"0.7.7", false},                   // goreleaser drops the v
 		{"v0.7", true},                     // not three-part
 	}
 	for _, tc := range cases {

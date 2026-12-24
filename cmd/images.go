@@ -73,6 +73,13 @@ func newImageCmd(eng engine.Runtime) *cli.Command {
 					if cmd.Args().Len() > 0 {
 						return cli.Exit(fmt.Sprintf("unexpected arguments: %v", cmd.Args().Slice()), 2)
 					}
+					what := "all dangling images"
+					if cmd.Bool("all") {
+						what = "ALL images not used by a container"
+					}
+					if err := confirmPrune(cmd, what); err != nil {
+						return err
+					}
 					printPruneReport("images", pruneImages(ctx, eng, cmd.Bool("all")))
 					return nil
 				},

@@ -159,7 +159,7 @@ func buildTestRoot(t *testing.T) *cli.Command {
 			newAICmd(mock),
 			newBuildCmd(mock),
 			newComposeCmd(mock),
-			newDaemonCmd(mock),
+			newDaemonCmd(mock, mock),
 			newExecCmd(mock),
 			newImageCmd(mock),
 			newImagesCmd(mock),
@@ -195,12 +195,14 @@ func newPermissiveMockRuntime() *engine.MockRuntime {
 		ExecStreamFunc: func(ctx context.Context, args ...string) (io.ReadCloser, error) {
 			return io.NopCloser(strings.NewReader("")), nil
 		},
-		ContainerRunFunc:      func(ctx context.Context, args []string, interactive bool) error { return nil },
-		ContainerListFunc:     func(ctx context.Context, all bool) ([]engine.ContainerInfo, error) { return nil, nil },
-		ContainerStopFunc:     func(ctx context.Context, nameOrID string) error { return nil },
-		ContainerStartFunc:    func(ctx context.Context, nameOrID string) error { return nil },
-		ContainerRemoveFunc:   func(ctx context.Context, nameOrID string, force bool) error { return nil },
-		ContainerExecFunc:     func(ctx context.Context, nameOrID string, args []string, interactive bool) error { return nil },
+		ContainerRunFunc:    func(ctx context.Context, args []string, interactive bool) error { return nil },
+		ContainerListFunc:   func(ctx context.Context, all bool) ([]engine.ContainerInfo, error) { return nil, nil },
+		ContainerStopFunc:   func(ctx context.Context, nameOrID string) error { return nil },
+		ContainerStartFunc:  func(ctx context.Context, nameOrID string) error { return nil },
+		ContainerRemoveFunc: func(ctx context.Context, nameOrID string, force bool) error { return nil },
+		ContainerExecFunc: func(ctx context.Context, nameOrID string, opts engine.ExecOptions, command []string) error {
+			return nil
+		},
 		ContainerLogsFunc:     func(ctx context.Context, nameOrID string, opts engine.LogsOptions) error { return nil },
 		ContainerInspectFunc:  func(ctx context.Context, nameOrID string) ([]byte, error) { return []byte("[]"), nil },
 		ImagePullFunc:         func(ctx context.Context, image string, opts engine.ImagePullOpts) error { return nil },

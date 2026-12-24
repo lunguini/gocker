@@ -51,16 +51,29 @@ type ContainerConfig struct {
 }
 
 type HostConfig struct {
-	Binds        []string              `json:"Binds,omitempty"`
-	PortBindings map[string][]PortBind `json:"PortBindings,omitempty"`
-	NetworkMode  string                `json:"NetworkMode"`
+	Binds          []string              `json:"Binds,omitempty"`
+	PortBindings   map[string][]PortBind `json:"PortBindings,omitempty"`
+	NetworkMode    string                `json:"NetworkMode"`
+	Mounts         []Mount               `json:"Mounts,omitempty"`
+	CapAdd         []string              `json:"CapAdd,omitempty"`
+	CapDrop        []string              `json:"CapDrop,omitempty"`
+	ReadonlyRootfs bool                  `json:"ReadonlyRootfs,omitempty"`
 	// The fields below are decoded so the create handler can honestly warn
 	// that it drops them (via the response Warnings array) instead of
 	// silently ignoring client intent. They are NOT forwarded to the backend.
 	Memory        int64          `json:"Memory,omitempty"`
-	CapAdd        []string       `json:"CapAdd,omitempty"`
+	Privileged    bool           `json:"Privileged,omitempty"`
 	ExtraHosts    []string       `json:"ExtraHosts,omitempty"`
 	RestartPolicy *RestartPolicy `json:"RestartPolicy,omitempty"`
+}
+
+// Mount is an entry of HostConfig.Mounts, which `docker run --mount` and
+// compose's long volume syntax use instead of Binds.
+type Mount struct {
+	Type     string `json:"Type"`
+	Source   string `json:"Source"`
+	Target   string `json:"Target"`
+	ReadOnly bool   `json:"ReadOnly"`
 }
 
 type RestartPolicy struct {
@@ -84,7 +97,13 @@ type CreateContainerRequest struct {
 	User         string              `json:"User,omitempty"`
 	Labels       map[string]string   `json:"Labels,omitempty"`
 	ExposedPorts map[string]struct{} `json:"ExposedPorts,omitempty"`
+	Healthcheck  *Healthcheck        `json:"Healthcheck,omitempty"`
 	HostConfig   *HostConfig         `json:"HostConfig,omitempty"`
+}
+
+// Healthcheck is only decoded to warn that it is not applied.
+type Healthcheck struct {
+	Test []string `json:"Test,omitempty"`
 }
 
 type CreateContainerResponse struct {

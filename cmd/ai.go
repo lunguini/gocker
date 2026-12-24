@@ -44,7 +44,7 @@ gocker run [flags] IMAGE [COMMAND] [ARGS...]
   -m SIZE               Memory limit (e.g., 4G)
   --rm                  Remove on exit
   --network NAME        Connect to network
-  --restart POLICY      Restart policy (warning: not supported by Apple Container CLI)
+  --restart POLICY      Restart policy (needs Docker Engine mode)
 
 gocker ps [-a]                         List containers (running, or all with -a)
 gocker stop CONTAINER                  Stop a container
@@ -91,7 +91,11 @@ gocker sandbox run AGENT [WORKSPACE]   Create and run agent sandbox
   --name NAME           Custom sandbox name
   --image IMAGE         Override template image
   -e KEY=VALUE          Extra environment variables
+  --network-policy deny Only allow hosts given with --allow-host (enforced outside the VM)
+  --allow-host HOST     example.com, *.example.com, example.com:8443, or a preset like github, npm, pypi
 
+gocker sandbox allow NAME HOST...      Allow more hosts in a running sandbox
+gocker sandbox network NAME            Show allowed and denied connections
 gocker sandbox ls                      List sandboxes
 gocker sandbox attach NAME             Attach to running sandbox
 gocker sandbox logs [-f] NAME          View sandbox logs
@@ -113,7 +117,7 @@ Use with Docker tools: DOCKER_HOST=unix://$HOME/.gocker/gocker.sock
 
 isolation: full|hybrid|shared          VM isolation mode
 sharedVM:
-  image: docker.io/adyjay/gocker:base-latest
+  engine: docker                       Docker Engine in the VM (or nerdctl)
   memory: 4G
   cpus: 4
 

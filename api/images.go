@@ -11,6 +11,10 @@ import (
 )
 
 func (s *Server) handleImageList(w http.ResponseWriter, r *http.Request) {
+	filt, ok := listFiltersFor(w, r, "dangling")
+	if !ok {
+		return
+	}
 	images, err := s.eng.ImageList(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -19,6 +23,13 @@ func (s *Server) handleImageList(w http.ResponseWriter, r *http.Request) {
 
 	var result []ImageJSON
 	for _, img := range images {
+		if len(filt.dangling) > 0 {
+			want := slices.Contains(filt.dangling, "true") || slices.Contains(filt.dangling, "1")
+			isDangling := img.Name == "" || img.Name == "<none>" || img.Tag == "" || img.Tag == "<none>"
+			if want != isDangling {
+				continue
+			}
+		}
 		repoTag := img.Name
 		if img.Tag != "" {
 			repoTag = img.Name + ":" + img.Tag

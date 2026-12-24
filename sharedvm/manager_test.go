@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/lunguini/gocker/config"
 	"github.com/lunguini/gocker/engine"
@@ -19,102 +20,186 @@ func newTestManager(rt engine.Runtime) *Manager {
 	}
 }
 
-// ---- getContainerStatus tests ----
+// ---- status resolution ----
 
-func TestGetContainerStatus_JSONArrayWithStatus(t *testing.T) {
-	rt := &engine.MockRuntime{
-		ContainerInspectFunc: func(ctx context.Context, nameOrID string) ([]byte, error) {
-			return []byte(`[{"status":"running","configuration":{"id":"gocker-shared"}}]`), nil
-		},
+func TestResolveStatus(t *testing.T) {
+	inspectOK := func(out string) func(context.Context, string) ([]byte, error) {
+		return func(context.Context, string) ([]byte, error) { return []byte(out), nil }
 	}
-	m := newTestManager(rt)
-	got := m.getContainerStatus(context.Background())
-	if got != "running" {
-		t.Errorf("expected \"running\", got %q", got)
+	inspectErr := func(err error) func(context.Context, string) ([]byte, error) {
+		return func(context.Context, string) ([]byte, error) { return nil, err }
+	}
+	tests := []struct {
+		name    string
+		inspect func(context.Context, string) ([]byte, error)
+		answers bool
+		want    string
+		wantErr bool
+	}{
+		{"array, string status", inspectOK(`[{"status":"running"}]`), false, "running", false},
+		{"object, string status", inspectOK(`{"status":"stopped"}`), false, "stopped", false},
+		{"1.1.0 status object", inspectOK(`[{"status":{"state":"running","networks":[]}}]`), false, "running", false},
+		{"shutting down", inspectOK(`[{"status":{"state":"stopping"}}]`), false, "stopping", false},
+		{"unknown name", inspectOK(`[]`), false, "", false},
+		{"not found error", inspectErr(errors.New("no such container")), false, "", false},
+		{"classified not found", inspectErr(engine.ErrNotFound), false, "", false},
+		// Everything below used to count as "missing" and got the VM deleted.
+		{"failed inspect, VM silent", inspectErr(errors.New("XPC connection error")), false, "", true},
+		{"failed inspect, VM answers", inspectErr(errors.New("XPC connection error")), true, "running", false},
+		{"no status field", inspectOK(`[{"configuration":{}}]`), false, "", true},
+		{"garbage", inspectOK(`not json`), false, "", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := newTestManager(&engine.MockRuntime{
+				ContainerInspectFunc: tt.inspect,
+				ExecFunc: func(context.Context, ...string) ([]byte, []byte, error) {
+					if tt.answers {
+						return nil, nil, nil
+					}
+					return nil, nil, errors.New("not running")
+				},
+			})
+			got, err := m.resolveStatus(context.Background())
+			if got != tt.want || (err != nil) != tt.wantErr {
+				t.Errorf("got (%q, %v), want (%q, error=%v)", got, err, tt.want, tt.wantErr)
+			}
+		})
 	}
 }
 
-func TestGetContainerStatus_JSONObjectWithStatus(t *testing.T) {
-	rt := &engine.MockRuntime{
-		ContainerInspectFunc: func(ctx context.Context, nameOrID string) ([]byte, error) {
-			return []byte(`{"status":"stopped"}`), nil
+// A VM whose state cannot be determined must never be removed or recreated:
+// every image and volume lives inside it. The mock panics on Remove/Run.
+func TestEnsureRunning_UnknownStateNeverTouchesVM(t *testing.T) {
+	useTempState(t)
+	m := newTestManager(&engine.MockRuntime{
+		ContainerInspectFunc: func(context.Context, string) ([]byte, error) {
+			return nil, errors.New("XPC connection interrupted")
 		},
-	}
-	m := newTestManager(rt)
-	got := m.getContainerStatus(context.Background())
-	if got != "stopped" {
-		t.Errorf("expected \"stopped\", got %q", got)
+		ExecFunc: func(context.Context, ...string) ([]byte, []byte, error) {
+			return nil, nil, errors.New("not running")
+		},
+	})
+	if err := m.EnsureRunning(context.Background()); err == nil || !strings.Contains(err.Error(), "leaving it untouched") {
+		t.Errorf("got %v, want a refusal", err)
 	}
 }
 
-func TestGetContainerStatus_NestedStatusInArray(t *testing.T) {
-	rt := &engine.MockRuntime{
-		ContainerInspectFunc: func(ctx context.Context, nameOrID string) ([]byte, error) {
-			return []byte(`[{"configuration":{"id":"gocker-shared","resources":{"memoryInBytes":4294967296}},"networks":[],"startedDate":796604637.228884,"status":"running"}]`), nil
+// If the name turns out to be taken after all, creation fails and the
+// existing VM stays.
+func TestEnsureRunning_NameTakenKeepsExistingVM(t *testing.T) {
+	useTempState(t)
+	inspects := 0
+	m := newTestManager(&engine.MockRuntime{
+		ContainerInspectFunc: func(context.Context, string) ([]byte, error) {
+			inspects++
+			if inspects == 1 {
+				return []byte(`[]`), nil // wrong answer
+			}
+			return []byte(`[{"status":"stopped"}]`), nil
 		},
-	}
-	m := newTestManager(rt)
-	got := m.getContainerStatus(context.Background())
-	if got != "running" {
-		t.Errorf("expected \"running\", got %q", got)
+		ExecFunc: func(context.Context, ...string) ([]byte, []byte, error) { return nil, nil, nil },
+		ContainerRunFunc: func(context.Context, []string, bool) error {
+			return errors.New("container already exists")
+		},
+	})
+	if err := m.EnsureRunning(context.Background()); err == nil {
+		t.Fatal("expected an error")
 	}
 }
 
-func TestGetContainerStatus_InspectError(t *testing.T) {
-	tmpDir := t.TempDir()
-	origStateDir := stateDir
-	stateDir = func() string { return tmpDir }
-	defer func() { stateDir = origStateDir }()
-
-	rt := &engine.MockRuntime{
-		ContainerInspectFunc: func(ctx context.Context, nameOrID string) ([]byte, error) {
-			return nil, errors.New("container not found")
+func TestStart_WaitsForContainerd(t *testing.T) {
+	useTempState(t)
+	probes := 0
+	m := newTestManager(&engine.MockRuntime{
+		ContainerInspectFunc: func(context.Context, string) ([]byte, error) { return []byte(`[{"status":"stopped"}]`), nil },
+		ContainerStartFunc:   func(context.Context, string) error { return nil },
+		ExecFunc: func(context.Context, ...string) ([]byte, []byte, error) {
+			probes++
+			if probes < 3 {
+				return nil, nil, errors.New("containerd.sock: no such file")
+			}
+			return nil, nil, nil
 		},
+	})
+	if err := m.EnsureRunning(context.Background()); err != nil {
+		t.Fatal(err)
 	}
-	m := newTestManager(rt)
-	got := m.getContainerStatus(context.Background())
-	if got != "" {
-		t.Errorf("expected \"\", got %q", got)
+	if probes != 3 {
+		t.Errorf("probed %d times, want 3", probes)
 	}
 }
 
-func TestGetContainerStatus_EmptyArray(t *testing.T) {
-	rt := &engine.MockRuntime{
-		ContainerInspectFunc: func(ctx context.Context, nameOrID string) ([]byte, error) {
-			return []byte(`[]`), nil
-		},
+func TestReleaseIfIdle(t *testing.T) {
+	tests := []struct {
+		name                 string
+		running, all, vols   string
+		fail                 bool
+		wantStop, wantRemove bool
+		wantErr              bool
+	}{
+		{name: "another project is running", running: "a", all: "a"},
+		{name: "named volume left", vols: "db", wantStop: true},
+		{name: "stopped container left", all: "a", wantStop: true},
+		{name: "empty", wantRemove: true},
+		{name: "contents unknown", fail: true, wantErr: true},
 	}
-	m := newTestManager(rt)
-	got := m.getContainerStatus(context.Background())
-	if got != "unknown" {
-		t.Errorf("expected \"unknown\", got %q", got)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			useTempState(t)
+			var stopped, removed bool
+			m := newTestManager(&engine.MockRuntime{
+				ContainerInspectFunc: func(context.Context, string) ([]byte, error) { return []byte(`[{"status":"running"}]`), nil },
+				ExecFunc: func(_ context.Context, args ...string) ([]byte, []byte, error) {
+					if tt.fail {
+						return nil, nil, errors.New("containerd down")
+					}
+					switch strings.Join(args[3:], " ") {
+					case "ps -q":
+						return []byte(tt.running), nil, nil
+					case "ps -a -q":
+						return []byte(tt.all), nil, nil
+					case "volume ls -q":
+						return []byte(tt.vols), nil, nil
+					}
+					return nil, nil, nil
+				},
+				ContainerStopFunc:   func(context.Context, string) error { stopped = true; return nil },
+				ContainerRemoveFunc: func(context.Context, string, bool) error { removed = true; return nil },
+			})
+			err := m.ReleaseIfIdle(context.Background())
+			if stopped != tt.wantStop || removed != tt.wantRemove || (err != nil) != tt.wantErr {
+				t.Errorf("stopped=%v removed=%v err=%v", stopped, removed, err)
+			}
+		})
 	}
 }
 
-func TestGetContainerStatus_NoStatusField(t *testing.T) {
-	rt := &engine.MockRuntime{
-		ContainerInspectFunc: func(ctx context.Context, nameOrID string) ([]byte, error) {
-			return []byte(`[{"configuration":{"id":"gocker-shared"}}]`), nil
-		},
-	}
-	m := newTestManager(rt)
-	got := m.getContainerStatus(context.Background())
-	if got != "unknown" {
-		t.Errorf("expected \"unknown\", got %q", got)
+// Failing to look inside the VM is not the same as finding it empty.
+func TestExpandMounts_UnknownContentsRefuses(t *testing.T) {
+	for _, status := range []string{"running", "stopped"} {
+		useTempState(t)
+		m := newTestManager(&engine.MockRuntime{
+			ContainerInspectFunc: func(context.Context, string) ([]byte, error) {
+				return []byte(`[{"status":"` + status + `"}]`), nil
+			},
+			ExecFunc: func(context.Context, ...string) ([]byte, []byte, error) {
+				return nil, nil, errors.New("containerd not up yet")
+			},
+		})
+		err := m.ExpandMounts(context.Background(), []string{"/opt/data"})
+		if err == nil || !strings.Contains(err.Error(), "could not be checked") {
+			t.Errorf("%s: got %v, want a refusal", status, err)
+		}
 	}
 }
 
-func TestGetContainerStatus_InvalidJSON(t *testing.T) {
-	rt := &engine.MockRuntime{
-		ContainerInspectFunc: func(ctx context.Context, nameOrID string) ([]byte, error) {
-			return []byte(`not json at all`), nil
-		},
-	}
-	m := newTestManager(rt)
-	got := m.getContainerStatus(context.Background())
-	if got != "unknown" {
-		t.Errorf("expected \"unknown\", got %q", got)
-	}
+func useTempState(t *testing.T) {
+	t.Helper()
+	dir, origDir, origInterval := t.TempDir(), stateDir, readyInterval
+	stateDir = func() string { return dir }
+	readyInterval = time.Millisecond
+	t.Cleanup(func() { stateDir, readyInterval = origDir, origInterval })
 }
 
 // ---- EnsureRunning state machine tests ----
@@ -152,6 +237,7 @@ func TestEnsureRunning_Stopped_Starts(t *testing.T) {
 			startedName = nameOrID
 			return nil
 		},
+		ExecFunc: func(ctx context.Context, args ...string) ([]byte, []byte, error) { return nil, nil, nil },
 	}
 	m := newTestManager(rt)
 	err := m.EnsureRunning(context.Background())
@@ -199,8 +285,8 @@ func TestEnsureRunning_Missing_Creates(t *testing.T) {
 	if err != nil {
 		t.Errorf("expected nil error, got %v", err)
 	}
-	if !removeCalled {
-		t.Error("expected ContainerRemove to be called for orphan cleanup")
+	if removeCalled {
+		t.Error("nothing may be removed before creating the VM")
 	}
 	if !runCalled {
 		t.Error("expected ContainerRun to be called")
@@ -210,39 +296,38 @@ func TestEnsureRunning_Missing_Creates(t *testing.T) {
 	}
 }
 
+// A failed attempt cleans up what it created, recognised by its label.
 func TestEnsureRunning_CreateFails_CleansUp(t *testing.T) {
-	tmpDir := t.TempDir()
-	origStateDir := stateDir
-	stateDir = func() string { return tmpDir }
-	defer func() { stateDir = origStateDir }()
-
-	removeCount := 0
-	rt := &engine.MockRuntime{
-		ContainerInspectFunc: func(ctx context.Context, nameOrID string) ([]byte, error) {
-			return nil, errors.New("no such container")
+	useTempState(t)
+	removed := 0
+	created := ""
+	m := newTestManager(&engine.MockRuntime{
+		ContainerInspectFunc: func(context.Context, string) ([]byte, error) {
+			if created == "" {
+				return nil, errors.New("no such container")
+			}
+			return []byte(`[{"configuration":{"labels":{"` + strings.Replace(created, "=", `":"`, 1) + `"}}}]`), nil
 		},
-		ExecFunc: func(ctx context.Context, args ...string) ([]byte, []byte, error) {
-			return nil, nil, errors.New("container not running")
-		},
-		ContainerRemoveFunc: func(ctx context.Context, nameOrID string, force bool) error {
-			removeCount++
+		ExecFunc: func(context.Context, ...string) ([]byte, []byte, error) { return nil, nil, nil },
+		ContainerRemoveFunc: func(context.Context, string, bool) error {
+			removed++
 			return nil
 		},
-		ContainerRunFunc: func(ctx context.Context, args []string, interactive bool) error {
+		ContainerRunFunc: func(_ context.Context, args []string, _ bool) error {
+			for i, a := range args {
+				if a == "--label" {
+					created = args[i+1]
+				}
+			}
 			return errors.New("run failed")
 		},
-	}
-	m := newTestManager(rt)
+	})
 	err := m.EnsureRunning(context.Background())
-	if err == nil {
-		t.Fatal("expected error, got nil")
+	if err == nil || !strings.Contains(err.Error(), "creating shared VM") {
+		t.Errorf("unexpected error %v", err)
 	}
-	if !strings.Contains(err.Error(), "creating shared VM") {
-		t.Errorf("expected error to contain \"creating shared VM\", got %q", err.Error())
-	}
-	// First remove is orphan cleanup, second is failure cleanup
-	if removeCount < 2 {
-		t.Errorf("expected ContainerRemove called at least 2 times, got %d", removeCount)
+	if removed != 1 {
+		t.Errorf("removed %d times, want 1", removed)
 	}
 }
 
@@ -315,10 +400,7 @@ func TestExpandMounts_AddsNewMount(t *testing.T) {
 			return nil, nil
 		},
 		ContainerInspectFunc: func(ctx context.Context, nameOrID string) ([]byte, error) {
-			if runCalled {
-				return []byte(`[{"status":"running"}]`), nil
-			}
-			return nil, errors.New("not found")
+			return []byte(`[{"status":"running"}]`), nil
 		},
 		ContainerRemoveFunc: func(ctx context.Context, nameOrID string, force bool) error {
 			removeCalled = true
@@ -332,10 +414,7 @@ func TestExpandMounts_AddsNewMount(t *testing.T) {
 			return nil
 		},
 		ExecFunc: func(ctx context.Context, args ...string) ([]byte, []byte, error) {
-			if runCalled {
-				return nil, nil, nil
-			}
-			return nil, nil, errors.New("not running")
+			return nil, nil, nil
 		},
 	}
 
@@ -384,6 +463,9 @@ func TestExpandMounts_VMHasState_NonInteractiveRefuses(t *testing.T) {
 
 	var runCalled bool
 	rt := &engine.MockRuntime{
+		ContainerInspectFunc: func(ctx context.Context, nameOrID string) ([]byte, error) {
+			return []byte(`[{"status":"running"}]`), nil
+		},
 		ExecFunc: func(ctx context.Context, args ...string) ([]byte, []byte, error) {
 			// Any nerdctl ps/images probe reports one item — the VM has state.
 			return []byte("abc123\n"), nil, nil
@@ -421,6 +503,9 @@ func TestExpandMounts_VMHasState_AssumeYesProceeds(t *testing.T) {
 
 	var runCalled bool
 	rt := &engine.MockRuntime{
+		ContainerInspectFunc: func(ctx context.Context, nameOrID string) ([]byte, error) {
+			return []byte(`[{"status":"running"}]`), nil
+		},
 		ContainerStopFunc: func(ctx context.Context, nameOrID string) error { return nil },
 		ContainerRemoveFunc: func(ctx context.Context, nameOrID string, force bool) error {
 			return nil

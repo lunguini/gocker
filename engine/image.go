@@ -292,20 +292,23 @@ func parseReference(ref string) (name, tag string) {
 }
 
 func (e *Engine) ImageRemove(ctx context.Context, image string) error {
-	_, stderr, err := e.Exec(ctx, "image", "delete", image)
-	if err != nil {
-		delErr := cliError(stderr, err)
-		// Apple's `container image delete` reports a generic "failed to
-		// delete one or more images" with no not-found marker, so the text
-		// alone can't be classified. `image inspect` does say "Image not
-		// found" — use it to disambiguate so the API layer can return 404
-		// for missing images (a documented Docker-compat invariant).
-		if !errors.Is(delErr, ErrNotFound) {
-			if _, istderr, ierr := e.Exec(ctx, "image", "inspect", image); ierr != nil && errors.Is(cliError(istderr, ierr), ErrNotFound) {
-				return fmt.Errorf("no such image %q: %w", image, ErrNotFound)
-			}
-		}
-		return delErr
+	return imageRemove(ctx, e.Exec, image)
+}
+
+// imageRemove asks whether the image exists before and after deleting it,
+// because the error of Apple's `image delete` does not tell. Its text is the
+// same for a missing image and for one that was deleted while the cleanup
+// after it stumbled over some other, damaged image.
+func imageRemove(ctx context.Context, run func(context.Context, ...string) ([]byte, []byte, error), image string) error {
+	missing := func() bool {
+		_, stderr, err := run(ctx, "image", "inspect", image)
+		return err != nil && errors.Is(cliError(stderr, err), ErrNotFound)
+	}
+	if missing() {
+		return fmt.Errorf("no such image %q: %w", image, ErrNotFound)
+	}
+	if _, stderr, err := run(ctx, "image", "delete", image); err != nil && !missing() {
+		return cliError(stderr, err)
 	}
 	return nil
 }

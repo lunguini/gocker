@@ -88,8 +88,8 @@ func (s *runtimeSwitch) ContainerRemove(ctx context.Context, nameOrID string, fo
 	return s.Load().ContainerRemove(ctx, nameOrID, force)
 }
 
-func (s *runtimeSwitch) ContainerExec(ctx context.Context, nameOrID string, args []string, interactive bool) error {
-	return s.Load().ContainerExec(ctx, nameOrID, args, interactive)
+func (s *runtimeSwitch) ContainerExec(ctx context.Context, nameOrID string, opts engine.ExecOptions, command []string) error {
+	return s.Load().ContainerExec(ctx, nameOrID, opts, command)
 }
 
 func (s *runtimeSwitch) ContainerLogs(ctx context.Context, nameOrID string, opts engine.LogsOptions) error {

@@ -100,6 +100,9 @@ func newNetworkCmd(eng engine.Runtime) *cli.Command {
 					if cmd.Args().Len() > 0 {
 						return cli.Exit("unexpected arguments: "+strings.Join(cmd.Args().Slice(), " "), 2)
 					}
+					if err := confirmPrune(cmd, "all networks not used by a container"); err != nil {
+						return err
+					}
 					printPruneReport("networks", pruneUnusedNetworks(ctx, eng))
 					return nil
 				},

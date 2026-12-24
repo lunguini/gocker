@@ -2,6 +2,8 @@
 
 Operator- and maintainer-facing notes. Start here when something is confusing that isn't obvious from the Go source.
 
+- [Docker Engine mode](docker-engine.md) — how it works, settings, commands, limits.
+- [Sandboxes](sandbox.md) — network policy, keys, and what a sandbox does not protect against.
 - [Image channels (`:latest` vs `:dev`)](image-channels.md) — how template images ship, which one gocker picks, CI mapping, release flow.
 - [Shared VM internals](shared-vm-internals.md) — the host/in-VM gocker split, compose paths, mount drift, error surfacing, and a fast diagnostic recipe when something fails.
 - [Docker CLI compatibility](docker-compatibility.md) — hand-written matrix of which Docker commands/endpoints gocker supports.

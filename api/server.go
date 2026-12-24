@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"regexp"
 	"syscall"
+	"time"
 
 	"github.com/lunguini/gocker/engine"
 )
@@ -115,7 +116,13 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 
 	go func() {
 		<-ctx.Done()
-		_ = srv.Shutdown(context.Background())
+		// Event and log streams never finish on their own, so waiting for
+		// them without a limit kept a "stopped" daemon alive indefinitely.
+		drain, done := context.WithTimeout(context.Background(), 3*time.Second)
+		defer done()
+		if srv.Shutdown(drain) != nil {
+			_ = srv.Close()
+		}
 	}()
 
 	if err := srv.Serve(listener); err != nil && err != http.ErrServerClosed {

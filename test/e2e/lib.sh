@@ -121,7 +121,7 @@ wait_for_healthy() {
 # timeout elapses. Use this for readiness probes when `healthcheck:` is not
 # honored (nerdctl compose on gocker ignores it, so we have to poll from the
 # outside).
-# Usage: retry_exec TIMEOUT PROJECT SERVICE -- cmd args...
+# Usage: retry_exec TIMEOUT PROJECT SERVICE cmd args...
 retry_exec() {
     local timeout="$1"; local project="$2"; local service="$3"; shift 3
     if [ "${1:-}" = "--" ]; then shift; fi
@@ -138,7 +138,7 @@ retry_exec() {
 # retry_exec_capture is like retry_exec but captures stdout on success and echoes
 # it. Returns 0 if the command ever succeeded AND an optional match pattern
 # ($1 when set via RETRY_MATCH env) is present in the output.
-# Usage: RETRY_MATCH='^1$' retry_exec_capture TIMEOUT PROJECT SERVICE -- cmd args...
+# Usage: RETRY_MATCH='^1$' retry_exec_capture TIMEOUT PROJECT SERVICE cmd args...
 retry_exec_capture() {
     local timeout="$1"; local project="$2"; local service="$3"; shift 3
     if [ "${1:-}" = "--" ]; then shift; fi
@@ -176,7 +176,7 @@ wait_for_log() {
 
 # gocker_exec runs a command inside a compose service via compose exec.
 # Kept as the legacy name for scenarios; prefer compose_cmd directly.
-# Usage: gocker_exec PROJECT SERVICE -- cmd args...
+# Usage: gocker_exec PROJECT SERVICE cmd args...
 gocker_exec() {
     local project="$1"; local service="$2"; shift 2
     compose_cmd -p "$project" exec -T "$service" "$@"

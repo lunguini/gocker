@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/lunguini/gocker/api"
 	"github.com/lunguini/gocker/config"
@@ -23,6 +24,9 @@ func gockerDir() string {
 	// here since every daemon/CLI path needs ~/.gocker to do anything useful.
 	return filepath.Join(fsutil.HomeDir(), ".gocker")
 }
+
+func daemonPIDPath() string { return filepath.Join(gockerDir(), "daemon.pid") }
+func daemonLogPath() string { return filepath.Join(gockerDir(), "daemon.log") }
 
 // readDaemonPID reads and parses the daemon pidfile, returning ok=false if
 // the file is missing or unparsable.
@@ -60,7 +64,66 @@ func daemonProcessLooksLikeGocker(pid int) bool {
 	return strings.Contains(name, "gocker")
 }
 
-func newDaemonCmd(eng engine.Runtime) *cli.Command {
+// spawnDaemon runs this binary as a background daemon. Its output goes to the
+// log, or a crash would leave no trace.
+func spawnDaemon(socket string) error {
+	exe, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("finding executable: %w", err)
+	}
+	if err := os.MkdirAll(gockerDir(), 0o755); err != nil {
+		return err
+	}
+	if st, err := os.Stat(daemonLogPath()); err == nil && st.Size() > 10<<20 {
+		_ = os.Rename(daemonLogPath(), daemonLogPath()+".1")
+	}
+	logFile, err := os.OpenFile(daemonLogPath(), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = logFile.Close() }()
+	args := []string{exe, "daemon", "start", "--foreground"}
+	if socket != socketPath() {
+		args = append(args, "--socket", socket)
+	}
+	proc, err := os.StartProcess(exe, args, &os.ProcAttr{
+		Dir:   "/",
+		Env:   os.Environ(),
+		Files: []*os.File{nil, logFile, logFile},
+		Sys:   &syscall.SysProcAttr{Setsid: true},
+	})
+	if err != nil {
+		return fmt.Errorf("starting daemon: %w", err)
+	}
+	return proc.Release()
+}
+
+// stopDaemonProcess ends the daemon and waits until it is gone.
+func stopDaemonProcess(pid int) error {
+	proc, err := os.FindProcess(pid)
+	if err != nil {
+		return fmt.Errorf("finding process: %w", err)
+	}
+	if err := proc.Signal(syscall.SIGTERM); err != nil {
+		return fmt.Errorf("stopping daemon: %w", err)
+	}
+	for range 100 {
+		if !daemonProcessAlive(pid) {
+			return nil
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return proc.Kill()
+}
+
+// newDaemonCmd takes both runtimes: the API serves eng (which may proxy into
+// the shared VM), while the VM itself can only be managed through hostRT.
+// Managing the VM through eng sent the commands into the VM they were about,
+// and `vm rm` / `vm update` deadlocked on the VM's own lifecycle lock.
+func newDaemonCmd(eng, hostRT engine.Runtime) *cli.Command {
+	if cfg := config.Load(); cfg.UsesDockerEngine(cfg.Isolation) {
+		return newEngineDaemonCmd(cfg, hostRT)
+	}
 	return &cli.Command{
 		Name:  "daemon",
 		Usage: "Manage the gocker API daemon",
@@ -76,11 +139,11 @@ func newDaemonCmd(eng engine.Runtime) *cli.Command {
 					dir := gockerDir()
 					_ = os.MkdirAll(dir, 0755)
 
+					pidPath := daemonPIDPath()
 					socketPath := cmd.String("socket")
 					if socketPath == "" {
 						socketPath = filepath.Join(dir, "gocker.sock")
 					}
-					pidPath := filepath.Join(dir, "daemon.pid")
 
 					if existingPID, ok := readDaemonPID(pidPath); ok && daemonProcessAlive(existingPID) {
 						return fmt.Errorf("daemon already running (pid %d); run 'gocker daemon stop' first", existingPID)
@@ -114,30 +177,10 @@ func newDaemonCmd(eng engine.Runtime) *cli.Command {
 						return srv.ListenAndServe(ctx)
 					}
 
-					// Background mode: re-exec ourselves
-					exe, err := os.Executable()
-					if err != nil {
-						return fmt.Errorf("finding executable: %w", err)
+					if err := spawnDaemon(socketPath); err != nil {
+						return err
 					}
-					reExecArgs := []string{exe, "daemon", "start", "--foreground"}
-					if socketPath != filepath.Join(dir, "gocker.sock") {
-						reExecArgs = append(reExecArgs, "--socket", socketPath)
-					}
-					proc, err := os.StartProcess(exe,
-						reExecArgs,
-						&os.ProcAttr{
-							Dir:   "/",
-							Env:   os.Environ(),
-							Files: []*os.File{nil, nil, nil},
-							Sys:   &syscall.SysProcAttr{Setsid: true},
-						},
-					)
-					if err != nil {
-						return fmt.Errorf("starting daemon: %w", err)
-					}
-					fmt.Printf("Daemon started (pid %d)\n", proc.Pid)
-					fmt.Printf("Socket: %s\n", socketPath)
-					_ = proc.Release()
+					fmt.Printf("Daemon started\nSocket: %s\n", socketPath)
 					return nil
 				},
 			},
@@ -159,12 +202,8 @@ func newDaemonCmd(eng engine.Runtime) *cli.Command {
 					if !daemonProcessLooksLikeGocker(pid) {
 						return fmt.Errorf("pid %d in %s does not look like a gocker process (possible pid reuse); refusing to signal it — remove the pid file manually if you're sure the daemon isn't running", pid, pidPath)
 					}
-					proc, err := os.FindProcess(pid)
-					if err != nil {
-						return fmt.Errorf("finding process: %w", err)
-					}
-					if err := proc.Signal(syscall.SIGTERM); err != nil {
-						return fmt.Errorf("stopping daemon: %w", err)
+					if err := stopDaemonProcess(pid); err != nil {
+						return err
 					}
 					_ = os.Remove(pidPath)
 					fmt.Println("Daemon stopped")
@@ -192,7 +231,7 @@ func newDaemonCmd(eng engine.Runtime) *cli.Command {
 					// Show shared VM status if configured
 					cfg := config.Load()
 					if cfg.Isolation == "hybrid" || cfg.Isolation == "shared" {
-						vmMgr := sharedvm.NewManager(eng, cfg.SharedVM)
+						vmMgr := sharedvm.NewManager(hostRT, cfg.SharedVM)
 						vmStatus := vmMgr.Status(ctx)
 						if vmStatus == "" {
 							vmStatus = "not created"
@@ -211,7 +250,7 @@ func newDaemonCmd(eng engine.Runtime) *cli.Command {
 						Usage: "Show shared VM status",
 						Action: func(ctx context.Context, cmd *cli.Command) error {
 							cfg := config.Load()
-							vmMgr := sharedvm.NewManager(eng, cfg.SharedVM)
+							vmMgr := sharedvm.NewManager(hostRT, cfg.SharedVM)
 							status := vmMgr.Status(ctx)
 							if status == "" {
 								fmt.Println("Shared VM is not created")
@@ -227,7 +266,7 @@ func newDaemonCmd(eng engine.Runtime) *cli.Command {
 						Usage: "Stop the shared VM",
 						Action: func(ctx context.Context, cmd *cli.Command) error {
 							cfg := config.Load()
-							vmMgr := sharedvm.NewManager(eng, cfg.SharedVM)
+							vmMgr := sharedvm.NewManager(hostRT, cfg.SharedVM)
 							return vmMgr.Stop(ctx)
 						},
 					},
@@ -236,7 +275,10 @@ func newDaemonCmd(eng engine.Runtime) *cli.Command {
 						Usage: "Remove the shared VM",
 						Action: func(ctx context.Context, cmd *cli.Command) error {
 							cfg := config.Load()
-							vmMgr := sharedvm.NewManager(eng, cfg.SharedVM)
+							vmMgr := sharedvm.NewManager(hostRT, cfg.SharedVM)
+							if err := vmMgr.ConfirmDiscard(ctx, "removing the shared VM"); err != nil {
+								return err
+							}
 							return vmMgr.Remove(ctx)
 						},
 					},
@@ -245,20 +287,24 @@ func newDaemonCmd(eng engine.Runtime) *cli.Command {
 						Usage: "Pull the latest base image and recreate the shared VM",
 						Action: func(ctx context.Context, cmd *cli.Command) error {
 							cfg := config.Load()
-							vmMgr := sharedvm.NewManager(eng, cfg.SharedVM)
+							vmMgr := sharedvm.NewManager(hostRT, cfg.SharedVM)
 
-							// Remove existing VM
-							fmt.Println("Removing shared VM...")
-							_ = vmMgr.Remove(ctx)
+							if err := vmMgr.ConfirmDiscard(ctx, "updating the shared VM"); err != nil {
+								return err
+							}
 
-							// Pull latest base image via the host runtime
+							// Pull first: if this fails, the current VM stays.
 							image := cfg.SharedVM.Image
 							if image == "" {
-								image = "docker.io/adyjay/gocker:base-latest"
+								image = config.Defaults().SharedVM.Image
 							}
 							fmt.Printf("Pulling %s...\n", image)
-							if err := eng.ImagePull(ctx, image, engine.ImagePullOpts{}); err != nil {
+							if err := hostRT.ImagePull(ctx, image, engine.ImagePullOpts{}); err != nil {
 								return fmt.Errorf("pulling base image: %w", err)
+							}
+
+							if err := vmMgr.Remove(ctx); err != nil {
+								return err
 							}
 
 							// Recreate VM

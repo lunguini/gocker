@@ -27,7 +27,7 @@ func TestSaveAndLoadVMState(t *testing.T) {
 		t.Fatalf("SaveVMState: %v", err)
 	}
 
-	got, err := LoadVMState()
+	got, err := LoadVMState(vmName)
 	if err != nil {
 		t.Fatalf("LoadVMState: %v", err)
 	}
@@ -60,7 +60,7 @@ func TestLoadVMState_MissingFile(t *testing.T) {
 	stateDir = func() string { return tmpDir }
 	defer func() { stateDir = origStateDir }()
 
-	got, err := LoadVMState()
+	got, err := LoadVMState(vmName)
 	if got != nil {
 		t.Errorf("expected nil VMState for missing file, got %+v", got)
 	}
@@ -91,7 +91,7 @@ func TestDeleteVMState(t *testing.T) {
 		t.Fatalf("state file should exist before delete: %v", err)
 	}
 
-	if err := DeleteVMState(); err != nil {
+	if err := DeleteVMState(vmName); err != nil {
 		t.Fatalf("DeleteVMState: %v", err)
 	}
 
@@ -111,11 +111,39 @@ func TestLoadVMState_CorruptJSON(t *testing.T) {
 		t.Fatalf("WriteFile: %v", err)
 	}
 
-	got, err := LoadVMState()
+	got, err := LoadVMState(vmName)
 	if got != nil {
 		t.Errorf("expected nil VMState for corrupt JSON, got %+v", got)
 	}
 	if err == nil {
 		t.Fatal("expected error for corrupt JSON, got nil")
+	}
+}
+
+// Each compose project VM has its own state: removing one must not touch the
+// others, nor lock files another process may be holding.
+func TestDeleteVMState_LeavesOtherVMsAndLocks(t *testing.T) {
+	tmpDir := t.TempDir()
+	origStateDir := stateDir
+	stateDir = func() string { return tmpDir }
+	defer func() { stateDir = origStateDir }()
+
+	for _, name := range []string{vmName, "gocker-compose-a"} {
+		if err := SaveVMState(&VMState{Name: name, Status: "running"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lock := lifecycleLockPath(vmName)
+	if err := os.WriteFile(lock, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := DeleteVMState("gocker-compose-a"); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := LoadVMState(vmName); err != nil || st.Name != vmName {
+		t.Errorf("shared VM state lost: %+v, %v", st, err)
+	}
+	if _, err := os.Stat(lock); err != nil {
+		t.Errorf("lock file removed: %v", err)
 	}
 }

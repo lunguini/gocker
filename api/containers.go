@@ -28,9 +28,8 @@ func (s *Server) handleContainerList(w http.ResponseWriter, r *http.Request) {
 	// asks /containers/json with label constraints identifying the
 	// project+service and picks the first match. Returning everything makes
 	// compose operate on the wrong container (client instead of server).
-	filt, ferr := parseListFilters(r.URL.Query().Get("filters"))
-	if ferr != nil {
-		writeError(w, http.StatusBadRequest, "invalid filters: "+ferr.Error())
+	filt, ok := listFiltersFor(w, r, "label", "name", "id", "status", "ancestor")
+	if !ok {
 		return
 	}
 	// A status filter implies Docker returns matching containers regardless of
@@ -95,6 +94,12 @@ func (s *Server) handleContainerCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	mountArgs, err := foldMounts(req.HostConfig)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
 	// ext4-formatted volumes (Apple Container CLI's default) have a
 	// lost+found directory at the root which breaks initdb-style data-dir
 	// setup for Postgres/MySQL. Docker's ext4 volumes don't have this.
@@ -122,6 +127,9 @@ func (s *Server) handleContainerCreate(w http.ResponseWriter, r *http.Request) {
 	if req.WorkingDir != "" {
 		args = append(args, "-w", req.WorkingDir)
 	}
+	if req.User != "" {
+		args = append(args, "-u", req.User)
+	}
 	for _, env := range req.Env {
 		args = append(args, "-e", env)
 	}
@@ -135,6 +143,16 @@ func (s *Server) handleContainerCreate(w http.ResponseWriter, r *http.Request) {
 	if req.HostConfig != nil {
 		for _, bind := range req.HostConfig.Binds {
 			args = append(args, "-v", bind)
+		}
+		args = append(args, mountArgs...)
+		for _, c := range req.HostConfig.CapAdd {
+			args = append(args, "--cap-add", c)
+		}
+		for _, c := range req.HostConfig.CapDrop {
+			args = append(args, "--cap-drop", c)
+		}
+		if req.HostConfig.ReadonlyRootfs {
+			args = append(args, "--read-only")
 		}
 		// Docker CLI sends NetworkMode="default" on every `docker run` without
 		// an explicit --network; that's Docker Engine's internal sentinel
@@ -160,16 +178,9 @@ func (s *Server) handleContainerCreate(w http.ResponseWriter, r *http.Request) {
 		req.Cmd = append(append([]string{}, req.Entrypoint[1:]...), req.Cmd...)
 	}
 	args = append(args, req.Image)
-	// Guard the user's Cmd against flag reparsing in downstream CLIs. The
-	// inner `gocker run` (or nerdctl) consumes this arg list; if Cmd begins
-	// with or contains things like '-c' (literally the Docker API convention
-	// for `sh -c '...'`), a flag parser will happily steal it. Docker's own
-	// CLI stops at the image positional; we can't count on urfave/cli doing
-	// the same, so emit an explicit `--` separator.
-	if len(req.Cmd) > 0 {
-		args = append(args, "--")
-		args = append(args, req.Cmd...)
-	}
+	// No "--" separator: both backends stop parsing flags at the image, and
+	// Apple's CLI would pass the separator on as the program to run.
+	args = append(args, req.Cmd...)
 
 	// Create the container WITHOUT starting it. The backend prints the new
 	// container's real ID on stdout, which we return directly — no more
@@ -204,6 +215,35 @@ func (s *Server) handleContainerCreate(w http.ResponseWriter, r *http.Request) {
 		ID:       respID,
 		Warnings: warnings,
 	})
+}
+
+// foldMounts moves bind and volume entries of HostConfig.Mounts into Binds, so
+// one code path handles both forms, and returns CLI args for tmpfs mounts.
+// Unknown types are refused: silently starting without a mount sends the
+// container's data to a layer that is deleted with it.
+func foldMounts(hc *HostConfig) ([]string, error) {
+	if hc == nil {
+		return nil, nil
+	}
+	var args []string
+	for _, m := range hc.Mounts {
+		switch m.Type {
+		case "bind", "volume":
+			spec := m.Target
+			if m.Source != "" {
+				spec = m.Source + ":" + m.Target
+				if m.ReadOnly {
+					spec += ":ro"
+				}
+			}
+			hc.Binds = append(hc.Binds, spec)
+		case "tmpfs":
+			args = append(args, "--tmpfs", m.Target)
+		default:
+			return nil, fmt.Errorf("mount type %q (target %s) is not supported by gocker", m.Type, m.Target)
+		}
+	}
+	return args, nil
 }
 
 // portPublishArgs translates Docker's HostConfig.PortBindings and
@@ -277,15 +317,15 @@ func sortedExposedKeys(m map[string]struct{}) []string {
 // not forwarded to the backend — see the HostConfig struct comment.
 func unsupportedFieldWarnings(req *CreateContainerRequest) []string {
 	warnings := []string{}
-	if req.User != "" {
-		warnings = append(warnings, "User is not applied: Apple's container exec/run has no --user; set the user in the image instead")
+	if hc := req.Healthcheck; hc != nil && len(hc.Test) > 0 && hc.Test[0] != "NONE" {
+		warnings = append(warnings, "Healthcheck is not applied by gocker")
 	}
 	if hc := req.HostConfig; hc != nil {
 		if hc.Memory > 0 {
 			warnings = append(warnings, "HostConfig.Memory is not applied by gocker")
 		}
-		if len(hc.CapAdd) > 0 {
-			warnings = append(warnings, "HostConfig.CapAdd is not applied by gocker")
+		if hc.Privileged {
+			warnings = append(warnings, "HostConfig.Privileged is not applied by gocker")
 		}
 		if len(hc.ExtraHosts) > 0 {
 			warnings = append(warnings, "HostConfig.ExtraHosts is not applied by gocker")

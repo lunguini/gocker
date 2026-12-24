@@ -3,9 +3,11 @@ package cmd
 import (
 	"context"
 	"errors"
+	"os"
 	"testing"
 
 	"github.com/lunguini/gocker/engine"
+	"github.com/lunguini/gocker/sandbox"
 )
 
 func TestIsInUseError(t *testing.T) {
@@ -215,5 +217,74 @@ func TestPruneUnusedNetworks_InUseSkippedSilently(t *testing.T) {
 	}
 	if len(report.removed) != 1 || report.removed[0] != "orphan" {
 		t.Errorf("removed: got %v, want [orphan]", report.removed)
+	}
+}
+
+// In full isolation gocker's VMs and sandboxes are ordinary containers to the
+// backend, and stopped after every reboot.
+func TestPruneStoppedContainers_KeepsVMsAndSandboxes(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	if err := sandbox.SaveState(&sandbox.SandboxState{Name: "claude-app", ContainerID: "claude-app"}); err != nil {
+		t.Fatal(err)
+	}
+	var removed []string
+	rt := &engine.MockRuntime{
+		ContainerListFunc: func(context.Context, bool) ([]engine.ContainerInfo, error) {
+			var cs []engine.ContainerInfo
+			for _, n := range []string{"gocker-shared", "gocker-compose-shop", "claude-app", "junk"} {
+				cs = append(cs, engine.ContainerInfo{ID: n, Name: n, State: "stopped"})
+			}
+			return cs, nil
+		},
+		ContainerRemoveFunc: func(_ context.Context, id string, _ bool) error {
+			removed = append(removed, id)
+			return nil
+		},
+	}
+	pruneStoppedContainers(context.Background(), rt)
+	if len(removed) != 1 || removed[0] != "junk" {
+		t.Errorf("removed %v, want only [junk]", removed)
+	}
+}
+
+func TestPruneImages_AllNeedsContainerListAndNormalizesRefs(t *testing.T) {
+	listErr := errors.New("list failed")
+	var removed []string
+	rt := &engine.MockRuntime{
+		ImageListFunc: func(context.Context) ([]engine.ImageInfo, error) {
+			return []engine.ImageInfo{{Name: "nginx", Tag: "1"}}, nil
+		},
+		ContainerListFunc: func(context.Context, bool) ([]engine.ContainerInfo, error) {
+			return []engine.ContainerInfo{{Image: "docker.io/library/nginx:1"}}, listErr
+		},
+		ImageRemoveFunc: func(_ context.Context, ref string) error { removed = append(removed, ref); return nil },
+	}
+	pruneImages(context.Background(), rt, true)
+	listErr = nil
+	pruneImages(context.Background(), rt, true)
+	if len(removed) != 0 {
+		t.Errorf("removed %v, want nothing", removed)
+	}
+}
+
+func TestVolumePrune_ClosedStdinCancels(t *testing.T) {
+	devNull, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	orig := os.Stdin
+	os.Stdin = devNull
+	defer func() { os.Stdin = orig; _ = devNull.Close() }()
+
+	listed := false
+	rt := &engine.MockRuntime{VolumeListFunc: func(context.Context) ([]engine.VolumeInfo, error) {
+		listed = true
+		return nil, nil
+	}}
+	if err := newVolumeCmd(rt).Run(context.Background(), []string{"volume", "prune"}); err == nil || listed {
+		t.Errorf("prune without an answer must cancel: err=%v listed=%v", err, listed)
+	}
+	if err := newVolumeCmd(rt).Run(context.Background(), []string{"volume", "prune", "-f"}); err != nil || !listed {
+		t.Errorf("-f must skip the question: err=%v listed=%v", err, listed)
 	}
 }

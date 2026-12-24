@@ -2,10 +2,12 @@ package sandbox
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"time"
 
@@ -33,6 +35,11 @@ func ValidateName(name string) error {
 
 type Manager struct {
 	eng engine.Runtime
+	// held sandboxes keep running between agent sessions and can be guarded.
+	// That needs the helper program for Apple's VMs.
+	held bool
+	// spawn starts a guard process; tests replace it.
+	spawn func(*SandboxState) error
 }
 
 type RunOptions struct {
@@ -49,10 +56,13 @@ type RunOptions struct {
 	SyncState       bool
 	SyncSession     bool
 	ManagedSettings bool
+	Memory          string
+	CPUs            int
+	PolicySet       bool // NetworkPolicy was given explicitly
 }
 
 func NewManager(eng engine.Runtime) *Manager {
-	return &Manager{eng: eng}
+	return &Manager{eng: eng, held: runtime.GOOS == "darwin", spawn: spawnGuard}
 }
 
 func (m *Manager) Run(ctx context.Context, opts RunOptions) error {
@@ -60,36 +70,74 @@ func (m *Manager) Run(ctx context.Context, opts RunOptions) error {
 		return err
 	}
 
-	// Check if sandbox already exists in our state
-	existing, err := LoadState(opts.Name)
-	if err == nil {
-		// Verify the container actually exists and check its real status
-		realStatus := m.getContainerStatus(ctx, existing.ContainerID)
-		switch realStatus {
+	status, err := m.resolveStatus(ctx, opts.Name)
+	if err != nil {
+		return err
+	}
+
+	if err := checkWorkspace(opts.Workspace); err != nil {
+		return err
+	}
+
+	existing, loadErr := LoadState(opts.Name)
+	if loadErr == nil {
+		if existing.Workspace != opts.Workspace {
+			return fmt.Errorf("sandbox %q already exists for another workspace (%s); pass --name to create a second one", opts.Name, existing.Workspace)
+		}
+		if err := m.applyNetworkOptions(existing, opts); err != nil {
+			return err
+		}
+		if existing, err = LoadState(opts.Name); err != nil { // with new hosts
+			return err
+		}
+		if len(existing.Command) > 0 && (status == "running" || status == "stopped") {
+			if opts.Detach {
+				return m.background(ctx, existing)
+			}
+			return m.session(ctx, existing)
+		}
+		switch status {
 		case "running":
+			if opts.Detach {
+				fmt.Printf("Sandbox %q is already running\n", opts.Name)
+				return nil
+			}
 			fmt.Printf("Sandbox %q is already running, reattaching...\n", opts.Name)
 			return m.Attach(ctx, opts.Name)
-		case "stopped":
+		case "stopped", "exited", "created": // Apple says stopped, nerdctl the others
 			fmt.Printf("Sandbox %q exists but is stopped, starting...\n", opts.Name)
 			if err := m.eng.ContainerStart(ctx, existing.ContainerID); err != nil {
 				return fmt.Errorf("starting sandbox container: %w", err)
 			}
-			existing.Status = "running"
-			_ = SaveState(existing)
+			_ = UpdateState(opts.Name, func(s *SandboxState) { s.Status = "running" })
+			if err := m.startGuard(existing); err != nil {
+				return err
+			}
 			if !opts.Detach {
 				return m.Attach(ctx, opts.Name)
 			}
 			return nil
-		default:
-			// Container gone — clean up stale state and recreate
+		case "":
+			if existing.Status == statusStarting && time.Since(existing.Created) < startGrace {
+				return fmt.Errorf("sandbox %q is being created by another gocker process; try again in a moment", opts.Name)
+			}
 			fmt.Printf("Sandbox %q has stale state, recreating...\n", opts.Name)
-			_ = DeleteState(opts.Name)
+			// Never recreate it with less protection than it had.
+			opts.NetworkPolicy = existing.policy()
+			opts.AllowedHosts = existing.AllowedHosts
+			if err := DeleteState(opts.Name); err != nil {
+				return err
+			}
+		default:
+			return fmt.Errorf("sandbox %q is %s; try again in a moment", opts.Name, status)
 		}
+	} else if !errors.Is(loadErr, os.ErrNotExist) {
+		return loadErr
+	} else if status != "" {
+		// State is saved before the container is created, so a container
+		// without state is not one of ours. Never delete it.
+		return fmt.Errorf("a container named %q already exists and is not a gocker sandbox; pass a different --name or remove it with 'gocker rm %s'", opts.Name, opts.Name)
 	}
-
-	// Clean up any orphaned container from a previous failed run
-	// (exists in container CLI registry but not in our state)
-	_ = m.eng.ContainerRemove(ctx, opts.Name, true)
 
 	// Get template and ensure image exists
 	tmpl := GetTemplate(opts.Agent)
@@ -102,7 +150,7 @@ func (m *Manager) Run(ctx context.Context, opts RunOptions) error {
 		}
 		entryCmd = tmpl.EntryCmd
 	} else if opts.Agent != "custom" {
-		return fmt.Errorf("unknown agent %q (available: claude, custom)", opts.Agent)
+		return fmt.Errorf("unknown agent %q (available: claude, codex, gemini, custom)", opts.Agent)
 	}
 
 	if image == "" {
@@ -111,6 +159,13 @@ func (m *Manager) Run(ctx context.Context, opts RunOptions) error {
 
 	if opts.EntryOverride != "" {
 		entryCmd = strings.Fields(opts.EntryOverride)
+	}
+
+	if m.held {
+		return m.create(ctx, opts, tmpl, image, entryCmd)
+	}
+	if opts.NetworkPolicy == "deny" {
+		return errors.New("--network-policy deny is only available on macOS")
 	}
 
 	// Build run args
@@ -161,8 +216,16 @@ func (m *Manager) Run(ctx context.Context, opts RunOptions) error {
 	}
 
 	// Config sync mounts
-	configMounts := GetConfigMounts(opts.Agent, opts.SyncConfig, opts.SyncState, opts.ManagedSettings)
-	args = append(args, GenerateMountFlags(configMounts)...)
+	args = append(args, GenerateMountFlags(GetConfigMounts(opts.Agent, opts.ManagedSettings))...)
+	seedDir := filepath.Join(filesDir(opts.Name), "seed")
+	if err := writeSeed(seedDir, opts); err != nil {
+		return fmt.Errorf("copying agent config: %w", err)
+	}
+	seeds, err := seedMounts(seedDir)
+	if err != nil {
+		return err
+	}
+	args = append(args, GenerateMountFlags(seeds)...)
 
 	// Session sync — mount host session dir so /resume works across host and sandbox
 	if opts.SyncSession {
@@ -174,43 +237,77 @@ func (m *Manager) Run(ctx context.Context, opts RunOptions) error {
 	args = append(args, image)
 	args = append(args, entryCmd...)
 
-	// Run the container
-	interactive := !opts.Detach && termx.StdinIsTTY()
-	if err := m.eng.ContainerRun(ctx, args, interactive); err != nil {
-		// Clean up orphaned container that may have been registered
-		// by the container CLI before the error occurred
-		_ = m.eng.ContainerRemove(ctx, opts.Name, true)
-		return fmt.Errorf("running sandbox container: %w", err)
-	}
-
-	// Try to get container IP from inspect
-	containerIP := ""
-	inspectData, err := m.eng.ContainerInspect(ctx, opts.Name)
-	if err == nil {
-		var raw map[string]any
-		if json.Unmarshal(inspectData, &raw) == nil {
-			if ip, ok := raw["ip"].(string); ok {
-				containerIP = ip
-			}
-		}
-	}
-
-	// Save state
+	// Save state before running: an interactive run only returns when the
+	// agent exits, and until then a second `sandbox run` must be able to see
+	// that this sandbox exists.
 	state := &SandboxState{
 		Name:          opts.Name,
 		Agent:         opts.Agent,
 		Workspace:     opts.Workspace,
 		ContainerID:   opts.Name, // Use name as ID for now
-		Status:        "running",
+		Status:        statusStarting,
 		Created:       time.Now(),
 		NetworkPolicy: opts.NetworkPolicy,
 		AllowedHosts:  opts.AllowedHosts,
-		ContainerIP:   containerIP,
 	}
+	if err := SaveState(state); err != nil {
+		return fmt.Errorf("saving sandbox state: %w", err)
+	}
+
+	interactive := !opts.Detach && termx.StdinIsTTY()
+	runErr := m.eng.ContainerRun(ctx, args, interactive)
+
+	after, statusErr := m.resolveStatus(ctx, opts.Name)
+	if statusErr != nil {
+		after = "unknown"
+	}
+	if after == "" {
+		// Nothing was created (e.g. the image could not be pulled).
+		_ = DeleteState(opts.Name)
+		if runErr != nil {
+			return fmt.Errorf("running sandbox container: %w", runErr)
+		}
+		return fmt.Errorf("sandbox %q disappeared right after it was created", opts.Name)
+	}
+	state.Status = after
 	_ = SaveState(state)
 
+	if runErr != nil {
+		// The agent ended with an error or was interrupted. Keep the sandbox:
+		// it may hold work outside the mounted workspace.
+		fmt.Fprintf(os.Stderr, "Sandbox %q was kept. Run the same command to resume it, or 'gocker sandbox rm %s' to delete it.\n", opts.Name, opts.Name)
+		return runErr
+	}
 	fmt.Printf("Sandbox %q created\n", opts.Name)
 	return nil
+}
+
+// statusStarting is the saved status while the container is being created.
+const statusStarting = "starting"
+
+// startGrace bounds how long a "starting" state without a container is taken
+// to mean "in progress" (images are pulled in that window) and not "crashed".
+const startGrace = 10 * time.Minute
+
+// resolveStatus returns the container's status, or "" if it verifiably does
+// not exist. A failed inspect is an error, so that callers never mistake a
+// live sandbox for a missing one.
+func (m *Manager) resolveStatus(ctx context.Context, name string) (string, error) {
+	data, err := m.eng.ContainerInspect(ctx, name)
+	if err != nil {
+		if errors.Is(err, engine.ErrNotFound) {
+			return "", nil
+		}
+		return "", fmt.Errorf("checking sandbox %q: %w", name, err)
+	}
+	switch strings.TrimSpace(string(data)) {
+	case "", "[]", "null":
+		return "", nil
+	}
+	if status := jsonx.InspectStatus(data); status != "" {
+		return strings.ToLower(status), nil
+	}
+	return "unknown", nil
 }
 
 // writeSecretEnvFile writes KEY=VALUE lines to a 0600 temp file for
@@ -270,9 +367,6 @@ func (m *Manager) List() ([]*SandboxState, error) {
 // what's displayed.
 func (m *Manager) ListLive(ctx context.Context) ([]*SandboxState, error) {
 	states, err := ListStates()
-	if err != nil {
-		return nil, err
-	}
 	for _, s := range states {
 		if live := m.getContainerStatus(ctx, s.ContainerID); live != "" {
 			s.Status = live
@@ -280,7 +374,7 @@ func (m *Manager) ListLive(ctx context.Context) ([]*SandboxState, error) {
 			s.Status = "gone"
 		}
 	}
-	return states, nil
+	return states, err
 }
 
 func (m *Manager) Stop(ctx context.Context, name string) error {
@@ -294,8 +388,7 @@ func (m *Manager) Stop(ctx context.Context, name string) error {
 	if err := m.eng.ContainerStop(ctx, state.ContainerID); err != nil {
 		return err
 	}
-	state.Status = "stopped"
-	return SaveState(state)
+	return UpdateState(name, func(s *SandboxState) { s.Status, s.Background = "stopped", false })
 }
 
 func (m *Manager) Remove(ctx context.Context, name string) error {
@@ -306,14 +399,29 @@ func (m *Manager) Remove(ctx context.Context, name string) error {
 	if err != nil {
 		return fmt.Errorf("sandbox %q not found", name)
 	}
-	if err := m.eng.ContainerRemove(ctx, state.ContainerID, true); err != nil {
-		// Don't fail if container already gone
-		fmt.Fprintf(os.Stderr, "Warning: %v\n", err)
+	// Already gone is fine; for anything else keep the state, or the container
+	// would be left behind with nothing pointing at it.
+	if err := m.eng.ContainerRemove(ctx, state.ContainerID, true); err != nil && !errors.Is(err, engine.ErrNotFound) {
+		return err
+	}
+	if err := os.RemoveAll(filesDir(name)); err != nil { // name was validated
+		return err
 	}
 	return DeleteState(name)
 }
 
+// Attach opens a shell in a sandbox.
 func (m *Manager) Attach(ctx context.Context, name string) error {
+	// Apple's container CLI has no "attach" command.
+	// Use "exec" with an interactive shell instead. Launch via /bin/sh
+	// (present in virtually every image) and upgrade to bash when
+	// available, so bash-less images don't fail with a cryptic exec error.
+	shell := []string{"/bin/sh", "-c", "command -v bash >/dev/null 2>&1 && exec bash || exec sh"}
+	return m.Exec(ctx, name, engine.ExecOptions{Interactive: true, TTY: termx.StdinIsTTY()}, shell)
+}
+
+// Exec runs a command in a sandbox, which it starts if necessary.
+func (m *Manager) Exec(ctx context.Context, name string, opts engine.ExecOptions, command []string) error {
 	if err := ValidateName(name); err != nil {
 		return err
 	}
@@ -321,12 +429,12 @@ func (m *Manager) Attach(ctx context.Context, name string) error {
 	if err != nil {
 		return fmt.Errorf("sandbox %q not found", name)
 	}
-	// Apple's container CLI has no "attach" command.
-	// Use "exec" with an interactive shell instead. Launch via /bin/sh
-	// (present in virtually every image) and upgrade to bash when
-	// available, so bash-less images don't fail with a cryptic exec error.
-	shell := []string{"/bin/sh", "-c", "command -v bash >/dev/null 2>&1 && exec bash || exec sh"}
-	return m.eng.ContainerExec(ctx, state.ContainerID, shell, true)
+	if len(state.Command) > 0 {
+		command = append(m.enter(state), command...)
+	}
+	return m.inSession(ctx, state, func(ctx context.Context) error {
+		return m.eng.ContainerExec(ctx, state.ContainerID, opts, command)
+	})
 }
 
 func (m *Manager) Logs(ctx context.Context, name string, follow bool) error {

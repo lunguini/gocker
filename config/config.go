@@ -5,16 +5,20 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
+	"strconv"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 
 	"github.com/lunguini/gocker/internal/fsutil"
 )
 
-// cleanSemverTag matches exactly vX.Y.Z with no pre-release / build suffix.
+// cleanSemverTag matches exactly X.Y.Z with no pre-release / build suffix. The
+// "v" is optional: goreleaser injects {{.Version}}, which drops it.
 // git describe on a commit ahead of the tag appends -<n>-g<sha>; on a dirty
 // tree, -dirty — both fail this match and are treated as dev builds.
-var cleanSemverTag = regexp.MustCompile(`^v\d+\.\d+\.\d+$`)
+var cleanSemverTag = regexp.MustCompile(`^v?\d+\.\d+\.\d+$`)
 
 // IsDevVersion reports whether the given ldflags-injected version string
 // represents a non-release build. Used to pick :base-dev over :base-latest
@@ -24,6 +28,34 @@ func IsDevVersion(v string) bool {
 		return true
 	}
 	return !cleanSemverTag.MatchString(v)
+}
+
+const (
+	baseLatestImage = "docker.io/adyjay/gocker:base-latest"
+	baseAlphaImage  = "docker.io/adyjay/gocker:base-alpha"
+	baseDevImage    = "docker.io/adyjay/gocker:base-dev"
+)
+
+var (
+	defaultImage = baseLatestImage
+	imageChannel = "latest"
+	preRelease   = regexp.MustCompile(`^v?\d+\.\d+\.\d+-(alpha|beta|rc)\.\d+$`)
+)
+
+// ImageChannel is the suffix of the image tags that belong to this build:
+// "alpha" for a pre-release, otherwise "latest".
+func ImageChannel() string { return imageChannel }
+
+// SetVersion tells the package which build this is. Dev builds use :base-dev
+// by default, which tracks main; :base-latest only moves with a release.
+func SetVersion(v string) {
+	defaultImage, imageChannel = baseLatestImage, "latest"
+	switch {
+	case preRelease.MatchString(v):
+		defaultImage, imageChannel = baseAlphaImage, "alpha"
+	case IsDevVersion(v):
+		defaultImage = baseDevImage
+	}
 }
 
 // Config represents ~/.gocker/config.yaml.
@@ -47,6 +79,33 @@ type SharedVM struct {
 	CPUs          int      `yaml:"cpus,omitempty"`
 	Memory        string   `yaml:"memory,omitempty"`
 	WorkspaceDirs []string `yaml:"workspaceDirs,omitempty"` // host dirs to mount into VM
+
+	// Engine selects what runs containers in the VM: "docker" (Docker Engine)
+	// or "nerdctl" (the original implementation).
+	Engine string `yaml:"engine,omitempty"`
+	// EngineImage overrides the pinned Docker Engine image.
+	EngineImage string `yaml:"engineImage,omitempty"`
+	// Publish is where ports without an explicit address are published with
+	// Docker Engine: "localhost" (default) or "all" interfaces.
+	Publish string `yaml:"publish,omitempty"`
+	// FileEvents reports changes made on the Mac to programs in containers
+	// that watch bind-mounted files. Default: true.
+	FileEvents *bool `yaml:"fileEvents,omitempty"`
+	// Profile gives a separate VM with its own data, e.g. for tests.
+	Profile string `yaml:"profile,omitempty"`
+}
+
+// Values of SharedVM.Engine.
+const (
+	EngineDocker  = "docker"
+	EngineNerdctl = "nerdctl"
+)
+
+// UsesDockerEngine reports whether general commands go to Docker Engine in
+// the shared VM. isolation is the effective mode.
+func (c *Config) UsesDockerEngine(isolation string) bool {
+	return runtime.GOOS == "darwin" && c.Runtime != "nerdctl" && c.SharedVM.Engine == EngineDocker &&
+		(isolation == "hybrid" || isolation == "shared")
 }
 
 // EffectiveWorkspaceDirs returns WorkspaceDirs or defaults to user home.
@@ -57,6 +116,27 @@ func (s *SharedVM) EffectiveWorkspaceDirs() []string {
 	return []string{fsutil.HomeDir()}
 }
 
+// NormalizedMemory turns the user-supplied memory spec into something Apple's
+// container CLI understands. A bare integer (e.g. "4") is treated as bytes by
+// that CLI, which then fails with "minimum memory amount allowed is 200 MiB".
+// Users almost always mean gigabytes, so append G in that case. Empty or "0"
+// falls back to 4G.
+func (s *SharedVM) NormalizedMemory() string {
+	mem := strings.TrimSpace(s.Memory)
+	if mem == "" || mem == "0" {
+		return "4G"
+	}
+	last := mem[len(mem)-1]
+	switch last {
+	case 'K', 'k', 'M', 'm', 'G', 'g', 'T', 't', 'P', 'p', 'B', 'b':
+		return mem
+	}
+	if _, err := strconv.Atoi(mem); err == nil {
+		return mem + "G"
+	}
+	return mem
+}
+
 // Subsystem allows per-subsystem isolation override.
 type Subsystem struct {
 	Isolation string `yaml:"isolation,omitempty"`
@@ -65,7 +145,7 @@ type Subsystem struct {
 // SandboxConfig extends Subsystem with sandbox-specific settings.
 type SandboxConfig struct {
 	Isolation         string `yaml:"isolation,omitempty"`
-	SyncClaudeSession *bool  `yaml:"syncClaudeSession,omitempty"` // sync Claude Code sessions between host and sandbox (default: true)
+	SyncClaudeSession *bool  `yaml:"syncClaudeSession,omitempty"` // share Claude Code sessions between host and sandbox (default: false)
 }
 
 // Defaults returns a Config with sensible defaults.
@@ -73,7 +153,7 @@ func Defaults() *Config {
 	return &Config{
 		Isolation: "full",
 		SharedVM: SharedVM{
-			Image:  "docker.io/adyjay/gocker:base-latest",
+			Image:  defaultImage,
 			CPUs:   4,
 			Memory: "4G",
 		},
@@ -142,12 +222,14 @@ func (c *Config) IsolationFor(subsystem, cliOverride string) string {
 	return "full"
 }
 
-// SyncClaudeSession returns whether Claude Code sessions should be synced between host and sandbox.
+// SyncClaudeSession returns whether sandboxes share the Mac's Claude Code
+// sessions. Off by default: a sandboxed agent could then edit transcripts that
+// Claude Code on the Mac resumes later.
 func (c *Config) SyncClaudeSession() bool {
 	if c.Sandbox.SyncClaudeSession != nil {
 		return *c.Sandbox.SyncClaudeSession
 	}
-	return true // default: enabled
+	return false
 }
 
 // RuntimeBinary returns the path to the container runtime binary.

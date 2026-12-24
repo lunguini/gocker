@@ -6,6 +6,10 @@ import (
 )
 
 func (s *Server) handleVolumeList(w http.ResponseWriter, r *http.Request) {
+	filt, ok := listFiltersFor(w, r, "label", "name", "driver")
+	if !ok {
+		return
+	}
 	volumes, err := s.eng.VolumeList(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -14,6 +18,9 @@ func (s *Server) handleVolumeList(w http.ResponseWriter, r *http.Request) {
 
 	var result []*VolumeJSON
 	for _, v := range volumes {
+		if !filt.matchNamed(v.Name, "", v.Driver, v.Labels) {
+			continue
+		}
 		labels := v.Labels
 		if labels == nil {
 			labels = map[string]string{}

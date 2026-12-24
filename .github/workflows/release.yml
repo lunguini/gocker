@@ -6,7 +6,7 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   # Gate release on tests so a broken tag never ships. Integration tests
@@ -16,33 +16,37 @@ jobs:
     name: Pre-release tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version: "1.24"
+          go-version-file: go.mod
+      - name: VM helper # embedded; some tests need it
+        run: make agent
       - name: Unit tests
         run: go test ./...
       - name: Cross-compile Linux
         run: |
           GOOS=linux GOARCH=amd64 go build ./...
           GOOS=linux GOARCH=arm64 go build ./...
-      - uses: golangci/golangci-lint-action@v7
+      - uses: golangci/golangci-lint-action@9fae48acfc02a90574d7c304a1758ef9895495fa # v7
 
   release:
     needs: test
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version: "1.24"
+          go-version-file: go.mod
 
       - name: Run GoReleaser
-        uses: goreleaser/goreleaser-action@v6
+        uses: goreleaser/goreleaser-action@e435ccd777264be153ace6237001ef4d979d3a7a # v6
         with:
           version: "~> v2"
           args: release --clean
@@ -50,11 +54,13 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
 
+      # Not for pre-releases, which may come from a branch.
       - name: Generate CHANGELOG.md from tags
+        if: ${{ !contains(github.ref_name, '-') }}
         run: |
           echo "# Changelog" > CHANGELOG.md
           echo "" >> CHANGELOG.md
-          tags=($(git tag --sort=-v:refname))
+          tags=($(git tag --sort=-v:refname | grep -v -- -))
           for i in "${!tags[@]}"; do
             tag="${tags[$i]}"
             echo "## ${tag}" >> CHANGELOG.md
@@ -71,15 +77,19 @@ jobs:
             echo "" >> CHANGELOG.md
           done
 
-      - name: Commit CHANGELOG.md
+      # main only takes changes that passed the checks, also from here. A pull
+      # request opened by this workflow would not start them, so a person does.
+      - name: Push CHANGELOG.md to a branch
+        if: ${{ !contains(github.ref_name, '-') }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          # Save generated changelog, checkout main, then restore it
+          branch="changelog/${GITHUB_REF_NAME}"
           cp CHANGELOG.md /tmp/CHANGELOG.md
-          git checkout main
+          git checkout -f -B "$branch" origin/main
           cp /tmp/CHANGELOG.md CHANGELOG.md
           git add CHANGELOG.md
           git diff --cached --quiet && exit 0
           git commit -m "docs: update CHANGELOG.md for ${GITHUB_REF_NAME}"
-          git push origin main
+          git push --force origin "$branch"
+          echo "Open a pull request: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/compare/main...${branch}?expand=1" >> "$GITHUB_STEP_SUMMARY"

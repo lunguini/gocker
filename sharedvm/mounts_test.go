@@ -223,3 +223,44 @@ func TestResolveMountParent_SymlinkInPathIsResolved(t *testing.T) {
 		t.Errorf("got %q, want %q", got, want)
 	}
 }
+
+// On macOS /tmp is a symlink to /private/tmp. Either spelling must be covered
+// by a mount of the other, or every use recreates the VM.
+func TestTranslatePath_SymlinkedSpellings(t *testing.T) {
+	real := canonicalPath(t, t.TempDir())
+	link := filepath.Join(canonicalPath(t, t.TempDir()), "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct{ mount, path, want string }{
+		{real, link + "/a", "/vm/a"},
+		{link, real + "/a", "/vm/a"},
+		{real, link + "/not/yet/there", "/vm/not/yet/there"},
+	} {
+		if got, ok := TranslatePath(tt.path, map[string]string{tt.mount: "/vm"}); !ok || got != tt.want {
+			t.Errorf("mount %s, path %s: got %q %v, want %q", tt.mount, tt.path, got, ok, tt.want)
+		}
+	}
+}
+
+func TestTranslatePath_LongestMountWins(t *testing.T) {
+	mounts := map[string]string{"/a": "/vm1", "/a/b": "/vm2"}
+	for range 20 { // map order is random
+		if got, _ := TranslatePath("/a/b/c", mounts); got != "/vm2/c" {
+			t.Fatalf("got %q", got)
+		}
+	}
+}
+
+func TestTranslateMountArgs(t *testing.T) {
+	s := &SharedVMRuntime{manager: &Manager{mounts: map[string]string{"/ws": "/host/ws"}}}
+	args := []string{"--rm", "-v", "/ws/a:/a", "--mount", "type=bind,source=/ws/b,target=/b", "-v", "vol:/v", "--mount", "type=bind,src=/other,target=/c", "alpine", "tar", "-v", "/ws/x:/y"}
+	got, unmapped := s.translateMountArgs(args)
+	want := []string{"--rm", "-v", "/host/ws/a:/a", "--mount", "type=bind,source=/host/ws/b,target=/b", "-v", "vol:/v", "--mount", "type=bind,src=/other,target=/c", "alpine", "tar", "-v", "/ws/x:/y"}
+	if strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Errorf("got  %v\nwant %v", got, want)
+	}
+	if len(unmapped) != 1 || unmapped[0] != "/other" {
+		t.Errorf("unmapped = %v, want [/other]", unmapped)
+	}
+}

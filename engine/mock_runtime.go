@@ -21,7 +21,7 @@ type MockRuntime struct {
 	ContainerStopFunc     func(ctx context.Context, nameOrID string) error
 	ContainerStartFunc    func(ctx context.Context, nameOrID string) error
 	ContainerRemoveFunc   func(ctx context.Context, nameOrID string, force bool) error
-	ContainerExecFunc     func(ctx context.Context, nameOrID string, args []string, interactive bool) error
+	ContainerExecFunc     func(ctx context.Context, nameOrID string, opts ExecOptions, command []string) error
 	ContainerLogsFunc     func(ctx context.Context, nameOrID string, opts LogsOptions) error
 	ContainerInspectFunc  func(ctx context.Context, nameOrID string) ([]byte, error)
 	ImagePullFunc         func(ctx context.Context, image string, opts ImagePullOpts) error
@@ -132,11 +132,11 @@ func (m *MockRuntime) ContainerRemove(ctx context.Context, nameOrID string, forc
 	return m.ContainerRemoveFunc(ctx, nameOrID, force)
 }
 
-func (m *MockRuntime) ContainerExec(ctx context.Context, nameOrID string, args []string, interactive bool) error {
+func (m *MockRuntime) ContainerExec(ctx context.Context, nameOrID string, opts ExecOptions, command []string) error {
 	if m.ContainerExecFunc == nil {
 		panic("MockRuntime: ContainerExec called but ContainerExecFunc is nil")
 	}
-	return m.ContainerExecFunc(ctx, nameOrID, args, interactive)
+	return m.ContainerExecFunc(ctx, nameOrID, opts, command)
 }
 
 func (m *MockRuntime) ContainerLogs(ctx context.Context, nameOrID string, opts LogsOptions) error {

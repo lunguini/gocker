@@ -141,7 +141,14 @@ func (p *Proxy) Exec(ctx context.Context, args []string, interactive bool) error
 	for _, env := range os.Environ() {
 		key, val, _ := strings.Cut(env, "=")
 		if shouldForwardEnv(key, allow) {
-			val, _ = sharedvm.TranslatePath(val, mounts)
+			// Only rewrite values that are host paths. Everything else must
+			// arrive byte for byte: path cleaning turned "postgres://h"
+			// into "postgres:/h" and "" into ".".
+			if filepath.IsAbs(val) {
+				if vm, ok := sharedvm.TranslatePath(val, mounts); ok {
+					val = vm
+				}
+			}
 			execArgs = append(execArgs, "-e", key+"="+val)
 		}
 	}
@@ -156,31 +163,66 @@ func (p *Proxy) Exec(ctx context.Context, args []string, interactive bool) error
 // to VM-internal paths.
 func (p *Proxy) translateArgs(args []string) []string {
 	mounts := p.manager.Mounts()
+	cwd := resolvedCwd()
+	// toVM makes a path flag's value absolute (the VM has a different working
+	// directory) and translates it.
+	toVM := func(path string) string {
+		if path == "-" || path == "" {
+			return path
+		}
+		if !filepath.IsAbs(path) && cwd != "" {
+			path = filepath.Join(cwd, path)
+		}
+		vm, _ := sharedvm.TranslatePath(path, mounts)
+		return vm
+	}
+
 	result := make([]string, len(args))
 	copy(result, args)
 
+	globals := globalArgs(args)
 	for i := range result {
-		// Translate flag values
-		if i > 0 {
-			switch result[i-1] {
-			case "-f", "--file", "--project-directory":
-				result[i], _ = sharedvm.TranslatePath(result[i], mounts)
+		if i < len(globals) {
+			if i > 0 && composePathFlags[result[i-1]] {
+				result[i] = toVM(result[i])
+				continue
+			}
+			if name, val, ok := strings.Cut(result[i], "="); ok && composePathFlags[name] {
+				result[i] = name + "=" + toVM(val)
 				continue
 			}
 		}
-		// Translate positional args that look like absolute host paths.
-		// Skip container:path specs (used by compose cp).
+		// Translate positional args that look like absolute host paths,
+		// keeping compose cp's "dir/." form. Skip container:path specs.
 		if strings.HasPrefix(result[i], "/") && !strings.Contains(result[i], ":") {
-			result[i], _ = sharedvm.TranslatePath(result[i], mounts)
-		}
-		// Handle source/. paths (compose cp dir copy syntax)
-		if strings.HasPrefix(result[i], "/") && strings.HasSuffix(result[i], "/.") {
-			base := strings.TrimSuffix(result[i], "/.")
-			translated, _ := sharedvm.TranslatePath(base, mounts)
-			result[i] = translated + "/."
+			base, isDirCopy := strings.CutSuffix(result[i], "/.")
+			vm, ok := sharedvm.TranslatePath(base, mounts)
+			if !ok {
+				continue
+			}
+			if isDirCopy {
+				vm += "/."
+			}
+			result[i] = vm
 		}
 	}
 	return result
+}
+
+// composePathFlags are the global compose flags whose value is a host path.
+var composePathFlags = map[string]bool{
+	"-f": true, "--file": true,
+	"--project-directory": true,
+	"--env-file":          true,
+}
+
+// globalArgs returns the args before the subcommand. After it the same letters
+// mean other things: `logs -f` follows, `rm -f` forces.
+func globalArgs(args []string) []string {
+	if idx := SubcommandIndex(args); idx >= 0 {
+		return args[:idx]
+	}
+	return args
 }
 
 // resolvedCwd returns the current working directory with symlinks resolved
@@ -199,7 +241,7 @@ func resolvedCwd() string {
 
 // hasFileFlag returns true if args contain -f, --file, or --project-directory.
 func hasFileFlag(args []string) bool {
-	for _, a := range args {
+	for _, a := range globalArgs(args) {
 		switch a {
 		case "-f", "--file", "--project-directory":
 			return true
@@ -253,6 +295,7 @@ func referencedEnvVars(args []string, cwd string) map[string]bool {
 // names in cwd.
 func composeFilesToScan(args []string, cwd string) []string {
 	var files []string
+	args = globalArgs(args)
 	for i, a := range args {
 		switch {
 		case a == "-f" || a == "--file":

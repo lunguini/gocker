@@ -103,7 +103,7 @@ func (s *stubRuntime) ContainerRemove(ctx context.Context, nameOrID string, forc
 	}
 	return nil
 }
-func (s *stubRuntime) ContainerExec(ctx context.Context, nameOrID string, args []string, interactive bool) error {
+func (s *stubRuntime) ContainerExec(ctx context.Context, nameOrID string, opts engine.ExecOptions, command []string) error {
 	return nil
 }
 func (s *stubRuntime) ContainerLogs(ctx context.Context, nameOrID string, opts engine.LogsOptions) error {
