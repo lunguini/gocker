@@ -109,9 +109,12 @@ func runSetup(ctx context.Context, eng engine.Runtime, version string, nonIntera
 	}
 
 	// Step 4: Run container system start
-	fmt.Println("Initializing container system...")
-	if err := eng.ExecInteractive(ctx, "system", "start"); err != nil {
-		return fmt.Errorf("container system start failed: %w", err)
+	// Starting it again while it runs would disturb running VMs.
+	if _, _, err := eng.Exec(ctx, "system", "status"); err != nil {
+		fmt.Println("Initializing container system...")
+		if err := eng.ExecInteractive(ctx, "system", "start"); err != nil {
+			return fmt.Errorf("container system start failed: %w", err)
+		}
 	}
 	fmt.Println("Container system OK")
 

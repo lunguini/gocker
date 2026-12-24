@@ -23,7 +23,7 @@ echo done >result; exit 4
 IN
 cd "$WORK" || exit 1
 OUT=$("$GOCKER" sandbox run --name "$NAME" --network-policy deny --allow-host example.com --entrypoint "bash inside.sh" claude . 2>&1)
-is=$?
+is=$? RUN=$OUT
 [ $is = 4 ] && echo "ok    exit code of the agent" || { echo "FAIL  exit code $is"; FAILED=1; }
 has "no network card" "^interfaces: lo $"
 has "allowed host works" "^allowed 200"
@@ -36,5 +36,5 @@ not "the key is not in the sandbox" "must-stay-outside"
 OUT=$("$GOCKER" sandbox network "$NAME")
 has "denied host is logged" "DENY  www.google.com"
 "$GOCKER" sandbox rm "$NAME" >/dev/null
-[ $FAILED = 0 ] || echo "$OUT"
+[ $FAILED = 0 ] || printf '%s\n' "--- output:" "$RUN"
 exit $FAILED
