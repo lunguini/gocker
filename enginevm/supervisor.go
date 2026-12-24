@@ -129,10 +129,17 @@ func (s *Supervisor) connect(a *attempt) {
 // be reached is hung; it is restarted once.
 func (s *Supervisor) bringUp(ctx context.Context) (*mux.Session, error) {
 	progress := func(msg string) { s.set(PhaseStarting, msg) }
-	if err := s.vm.Start(ctx, progress); err != nil {
-		return nil, err
+	var sess *mux.Session
+	var err error
+	for range 3 {
+		if err := s.vm.Start(ctx, progress); err != nil {
+			return nil, err
+		}
+		// The VM may have been reported as running while it was going down.
+		if sess, err = s.link(ctx, 20*time.Second); !errors.Is(err, errNotRunning) {
+			break
+		}
 	}
-	sess, err := s.link(ctx, 25*time.Second)
 	if err != nil {
 		s.vm.logf("no link to the running VM: %v", err)
 		if err := s.vm.Recover(ctx, progress); err != nil {
@@ -151,6 +158,8 @@ func (s *Supervisor) bringUp(ctx context.Context) (*mux.Session, error) {
 	return sess, nil
 }
 
+var errNotRunning = errors.New("the Docker VM is not running")
+
 func (s *Supervisor) link(ctx context.Context, limit time.Duration) (*mux.Session, error) {
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
@@ -160,6 +169,9 @@ func (s *Supervisor) link(ctx context.Context, limit time.Duration) (*mux.Sessio
 		cancelOne()
 		if err == nil {
 			return sess, nil
+		}
+		if state, _, ierr := s.vm.Inspect(ctx); ierr == nil && state != Running {
+			return nil, errNotRunning
 		}
 		select {
 		case <-ctx.Done():
@@ -177,7 +189,7 @@ func (s *Supervisor) waitEngine(ctx context.Context, sess *mux.Session) error {
 	defer func() { _ = p.s.Close() }()
 	deadline := time.Now().Add(90 * time.Second)
 	for time.Now().Before(deadline) {
-		ready, err := p.check(10 * time.Second)
+		ready, err := p.check()
 		if err != nil {
 			return fmt.Errorf("the Docker VM stopped while starting: %w", err)
 		}
@@ -193,30 +205,21 @@ func (s *Supervisor) waitEngine(ctx context.Context, sess *mux.Session) error {
 	return fmt.Errorf("Docker Engine did not start. Its last messages:\n%s", s.vm.Logs(ctx, 15)) //nolint:staticcheck // product name
 }
 
-const probeInterval = 5 * time.Second
+const (
+	probeInterval = 5 * time.Second
+	probeTimeout  = 30 * time.Second // a busy VM or a Mac that just woke up is slow
+)
 
 // watch checks a link until it fails, then restores the engine so that ports
 // and restart policies work without waiting for the next docker command.
 func (s *Supervisor) watch(sess *mux.Session) {
 	p, err := newProbe(sess)
-	missed := 0
 	for err == nil {
 		select {
 		case <-sess.Done():
-			err = errors.New("link closed")
-			continue
 		case <-time.After(probeInterval):
 		}
-		if _, cerr := p.check(15 * time.Second); cerr != nil {
-			// After the Mac wakes up, the first probe may time out.
-			if missed++; missed >= 2 || !sess.Alive() {
-				err = cerr
-				continue
-			}
-			p, err = newProbe(sess)
-			continue
-		}
-		missed = 0
+		_, err = p.check()
 	}
 	_ = sess.Close()
 
@@ -235,6 +238,8 @@ func (s *Supervisor) watch(sess *mux.Session) {
 	s.vm.logf("lost the link to the VM: %v", err)
 
 	// If somebody stopped the VM on purpose, leave it stopped until needed.
+	// Its state takes a moment to change.
+	time.Sleep(2 * time.Second)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	if state, _, err := s.vm.Inspect(ctx); err == nil && state == Running {

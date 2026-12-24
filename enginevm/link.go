@@ -43,8 +43,9 @@ func (v *VM) dialLink(ctx context.Context, h mux.Handler) (*mux.Session, error) 
 		defer close(logDone)
 		sc := bufio.NewScanner(stderr)
 		for sc.Scan() {
-			last.set(sc.Text())
-			v.logf("%s", sc.Text())
+			if !last.set(sc.Text()) {
+				v.logf("%s", sc.Text())
+			}
 		}
 	}()
 	p := &procPipe{Reader: stdout, Writer: stdin, cmd: cmd, logDone: logDone}
@@ -60,27 +61,51 @@ func (v *VM) dialLink(ctx context.Context, h mux.Handler) (*mux.Session, error) 
 	}()
 	select {
 	case r := <-done:
-		if r.err != nil {
-			_ = p.Close()
-			<-logDone
-			if msg := last.get(); msg != "" {
-				return nil, errors.New(msg)
+		if r.err == nil {
+			if msg := last.release(); msg != "" {
+				v.logf("%s", msg)
 			}
+			return r.s, nil
 		}
-		return r.s, r.err
+		_ = p.Close()
+		<-logDone
+		if msg := last.get(); msg != "" {
+			return nil, errors.New(msg)
+		}
+		return nil, r.err
 	case <-ctx.Done():
 		_ = p.Close()
 		return nil, ctx.Err()
 	}
 }
 
+// lastLine keeps the reason why a connection failed, for the caller to
+// report. Once connected, lines are left for the log.
 type lastLine struct {
-	mu sync.Mutex
-	s  string
+	mu        sync.Mutex
+	s         string
+	connected bool
 }
 
-func (l *lastLine) set(s string) { l.mu.Lock(); l.s = s; l.mu.Unlock() }
-func (l *lastLine) get() string  { l.mu.Lock(); defer l.mu.Unlock(); return l.s }
+func (l *lastLine) set(s string) (kept bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.s = s
+	return !l.connected
+}
+
+func (l *lastLine) get() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.s
+}
+
+func (l *lastLine) release() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.connected = true
+	return l.s
+}
 
 type procPipe struct {
 	io.Reader
@@ -139,26 +164,30 @@ func (v *VM) serveVM(kind string, t mux.Target, accept func() (mux.Stream, error
 
 // probe is a control stream: it checks that the engine answers and keeps the
 // VM's clock right.
+//
+// Without an answer in probeTimeout it ends the whole session. Closing only
+// its own stream would again wait for the VM.
 type probe struct {
-	s   mux.Stream
-	enc io.Writer
-	dec *json.Decoder
+	sess *mux.Session
+	s    mux.Stream
+	dec  *json.Decoder
 }
 
 func newProbe(sess *mux.Session) (*probe, error) {
+	timer := time.AfterFunc(probeTimeout, func() { _ = sess.Close() })
+	defer timer.Stop()
 	s, err := sess.Open(mux.KindControl, mux.Target{})
 	if err != nil {
 		return nil, err
 	}
-	return &probe{s: s, enc: s, dec: json.NewDecoder(s)}, nil
+	return &probe{sess: sess, s: s, dec: json.NewDecoder(s)}, nil
 }
 
-// check asks for the engine's state. It fails if there is no answer in time,
-// after which the probe is unusable.
-func (p *probe) check(timeout time.Duration) (engineReady bool, err error) {
-	timer := time.AfterFunc(timeout, func() { _ = p.s.Close() })
+// check asks for the engine's state.
+func (p *probe) check() (engineReady bool, err error) {
+	timer := time.AfterFunc(probeTimeout, func() { _ = p.sess.Close() })
 	defer timer.Stop()
-	if _, err := fmt.Fprintf(p.enc, "%d\n", time.Now().UnixNano()); err != nil {
+	if _, err := fmt.Fprintf(p.s, "%d\n", time.Now().UnixNano()); err != nil {
 		return false, err
 	}
 	var reply struct {

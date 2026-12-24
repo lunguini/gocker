@@ -157,7 +157,7 @@ func (d *Daemon) forward(w http.ResponseWriter, r *http.Request) {
 }
 
 // engineAPI is the API version of DefaultImage.
-const engineAPI = "1.52"
+const engineAPI = "1.57"
 
 // ping answers for the engine while the VM starts. The docker CLI gives up on
 // a ping after two seconds but waits as long as needed for the real request.

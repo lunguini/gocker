@@ -21,6 +21,9 @@ import (
 func runInit(engineArgs []string) error {
 	log.SetFlags(log.LstdFlags | log.LUTC)
 	log.SetPrefix("vmagent: ")
+	if err := clearRuntimeState(); err != nil {
+		log.Printf("containers may not come back after a crash: %v", err)
+	}
 	aliasMacPaths()
 	tuneKernel()
 	go watchNetworkCard()
@@ -69,6 +72,16 @@ func superviseEngine(args []string, stop <-chan os.Signal) error {
 			backoff = min(2*backoff, 30*time.Second)
 		}
 	}
+}
+
+// clearRuntimeState puts /run in memory, as on any Linux machine. The VM's
+// root disk keeps it across restarts, and after a crash the engine then takes
+// the old state of a container for a running one and cannot start it.
+func clearRuntimeState() error {
+	if err := unix.Mount("tmpfs", "/run", "tmpfs", unix.MS_NOSUID|unix.MS_NODEV, "mode=755"); err != nil {
+		return fmt.Errorf("mounting /run: %w", err)
+	}
+	return nil
 }
 
 // aliasMacPaths makes macOS's symlinked directories work inside the VM. The

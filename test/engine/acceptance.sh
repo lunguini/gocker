@@ -132,11 +132,13 @@ name: acc
 services:
   db:
     image: $IMAGE
+    init: true
     command: sh -c 'sleep 1; touch /ready; sleep 300'
     volumes: [data:/data]
     healthcheck: {test: [CMD, test, -f, /ready], interval: 500ms, retries: 30}
   web:
     image: $IMAGE
+    init: true
     command: sh -c 'while true; do printf "HTTP/1.0 200 OK\r\n\r\n\$\$MSG" | nc -l -p 80; done'
     environment: {MSG: "\${ACC_MSG:-none}"}
     ports: ["18085:80"]
@@ -172,6 +174,8 @@ DF
 part_api() {
   local c=(curl -s --unix-socket "$SOCK")
   is "ping" "$("${c[@]}" http://d/_ping)" OK
+  is "engineAPI in enginevm/daemon.go is current" "$(d version --format '{{.Server.APIVersion}}')" \
+    "$(sed -n 's/^const engineAPI = "\(.*\)"/\1/p' "$(dirname "$0")/../../enginevm/daemon.go")"
   is "unknown container is 404" "$("${c[@]}" -o /dev/null -w '%{http_code}' http://d/v1.45/containers/nope/json)" 404
   is "socket is private" "$(stat -f %Lp "$SOCK")" 600
   is "80 parallel requests" "$(seq 80 | xargs -P 40 -I{} "${c[@]}" -o /dev/null -w '%{http_code}\n' http://d/containers/json | sort | uniq -c | tr -s ' ')" " 80 200"
