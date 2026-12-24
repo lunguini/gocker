@@ -11,6 +11,9 @@ on:
       - "v*" # Tagged releases → versioned image tags + :*-latest.
   workflow_dispatch: # Manual trigger
 
+permissions:
+  contents: read
+
 jobs:
   build-agents:
     runs-on: ubuntu-latest
@@ -22,12 +25,15 @@ jobs:
           - { agent: codex, context: templates/npm-agent, package: "@openai/codex" }
           - { agent: gemini, context: templates/npm-agent, package: "@google/gemini-cli" }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Determine tags
         id: tags
         run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+          if [[ "$GITHUB_REF" == refs/tags/v*-* ]]; then
+            # A pre-release uses its own images, see config.ImageChannel.
+            TAGS="adyjay/gocker:${{ matrix.agent }}-alpha"
+          elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             VERSION="${GITHUB_REF#refs/tags/}"
             TAGS="adyjay/gocker:${{ matrix.agent }}-latest,adyjay/gocker:${{ matrix.agent }}-${VERSION}"
           elif [[ "$GITHUB_REF" == refs/heads/main ]]; then
@@ -39,16 +45,16 @@ jobs:
           echo "tags=$TAGS" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - name: Log in to Docker Hub
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           username: ${{ vars.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Build and push
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: ${{ matrix.context }}
           build-args: PACKAGE=${{ matrix.package }}
@@ -61,13 +67,16 @@ jobs:
   build-base:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Determine version and tags
         id: meta
         run: |
           VERSION=$(git describe --tags --always --dirty 2>/dev/null || echo dev)
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+          if [[ "$GITHUB_REF" == refs/tags/v*-* ]]; then
+            VERSION="${GITHUB_REF#refs/tags/}"
+            TAGS="adyjay/gocker:base-alpha"
+          elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             VERSION="${GITHUB_REF#refs/tags/}"
             TAGS="adyjay/gocker:base-latest,adyjay/gocker:base-${VERSION}"
           elif [[ "$GITHUB_REF" == refs/heads/main ]]; then
@@ -80,25 +89,25 @@ jobs:
           echo "tags=$TAGS" >> "$GITHUB_OUTPUT"
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version: '1.26'
+          go-version-file: go.mod
 
       - name: Build gocker for Linux
         run: |
           GOOS=linux GOARCH=arm64 go build -ldflags "-X main.version=${{ steps.meta.outputs.version }}" -o templates/base/gocker .
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - name: Log in to Docker Hub
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           username: ${{ vars.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Build and push
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: templates/base
           platforms: linux/arm64

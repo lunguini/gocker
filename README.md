@@ -36,6 +36,8 @@ Two ways to run containers, plus sandboxes for coding agents:
 # Homebrew (recommended)
 brew tap lunguini/tap
 brew install gocker
+# or a pre-release, instead of the stable version:
+brew install lunguini/tap/gocker-alpha
 
 # Or with Go
 go install github.com/lunguini/gocker@latest

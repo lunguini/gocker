@@ -32,16 +32,28 @@ func IsDevVersion(v string) bool {
 
 const (
 	baseLatestImage = "docker.io/adyjay/gocker:base-latest"
+	baseAlphaImage  = "docker.io/adyjay/gocker:base-alpha"
 	baseDevImage    = "docker.io/adyjay/gocker:base-dev"
 )
 
-var defaultImage = baseLatestImage
+var (
+	defaultImage = baseLatestImage
+	imageChannel = "latest"
+	preRelease   = regexp.MustCompile(`^v?\d+\.\d+\.\d+-(alpha|beta|rc)\.\d+$`)
+)
+
+// ImageChannel is the suffix of the image tags that belong to this build:
+// "alpha" for a pre-release, otherwise "latest".
+func ImageChannel() string { return imageChannel }
 
 // SetVersion tells the package which build this is. Dev builds use :base-dev
 // by default, which tracks main; :base-latest only moves with a release.
 func SetVersion(v string) {
-	defaultImage = baseLatestImage
-	if IsDevVersion(v) {
+	defaultImage, imageChannel = baseLatestImage, "latest"
+	switch {
+	case preRelease.MatchString(v):
+		defaultImage, imageChannel = baseAlphaImage, "alpha"
+	case IsDevVersion(v):
 		defaultImage = baseDevImage
 	}
 }

@@ -45,8 +45,12 @@ changelog:
       - "^chore:"
 
 brews:
+  # Pre-releases (v1.2.3-alpha.1) only update gocker-alpha, so that nobody on
+  # the stable formula is upgraded to one.
   - name: gocker
-    repository:
+    skip_upload: auto
+    conflicts: [gocker-alpha]
+    repository: &tap
       owner: lunguini
       name: homebrew-tap
       token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
@@ -58,7 +62,18 @@ brews:
       bin.install "gocker"
     test: |
       system "#{bin}/gocker", "--version"
-
+  - name: gocker-alpha
+    skip_upload: "{{ if .Prerelease }}false{{ else }}true{{ end }}"
+    conflicts: [gocker]
+    repository: *tap
+    directory: Formula
+    homepage: "https://github.com/lunguini/gocker"
+    description: "Pre-release of gocker, the Docker-compatible CLI for Apple Container"
+    license: "Apache-2.0"
+    install: |
+      bin.install "gocker"
+    test: |
+      system "#{bin}/gocker", "--version"
 
 release:
   github:
