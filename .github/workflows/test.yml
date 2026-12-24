@@ -38,9 +38,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version-file: go.mod
-      # Built with the project's toolchain, or it cannot read its standard library.
-      - run: GOTOOLCHAIN=$(go env GOVERSION) go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          go-version: stable # go.mod's minimum cannot read a newer standard library
+      - run: go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
       # Fails only for vulnerable code that gocker can reach.
       - run: govulncheck ./... && GOOS=darwin govulncheck ./...
 
