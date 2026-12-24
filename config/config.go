@@ -30,6 +30,22 @@ func IsDevVersion(v string) bool {
 	return !cleanSemverTag.MatchString(v)
 }
 
+const (
+	baseLatestImage = "docker.io/adyjay/gocker:base-latest"
+	baseDevImage    = "docker.io/adyjay/gocker:base-dev"
+)
+
+var defaultImage = baseLatestImage
+
+// SetVersion tells the package which build this is. Dev builds use :base-dev
+// by default, which tracks main; :base-latest only moves with a release.
+func SetVersion(v string) {
+	defaultImage = baseLatestImage
+	if IsDevVersion(v) {
+		defaultImage = baseDevImage
+	}
+}
+
 // Config represents ~/.gocker/config.yaml.
 type Config struct {
 	Isolation string        `yaml:"isolation"` // full, hybrid, shared
@@ -125,7 +141,7 @@ func Defaults() *Config {
 	return &Config{
 		Isolation: "full",
 		SharedVM: SharedVM{
-			Image:  "docker.io/adyjay/gocker:base-latest",
+			Image:  defaultImage,
 			CPUs:   4,
 			Memory: "4G",
 		},

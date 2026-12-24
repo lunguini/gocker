@@ -56,8 +56,8 @@ func RunWizard(ctx context.Context, opts Options) error {
 	cfg.SharedVM.Engine = chooseEngine(interactive, fresh, isolation, existing.SharedVM.Engine)
 	cfg.SharedVM.CPUs = cpu
 	cfg.SharedVM.Memory = mem
-	if cfg.SharedVM.Engine == config.EngineDocker && cfg.SharedVM.Image == config.Defaults().SharedVM.Image {
-		cfg.SharedVM.Image = "" // belongs to the other engine
+	if cfg.SharedVM.Image == config.Defaults().SharedVM.Image {
+		cfg.SharedVM.Image = "" // the default may change
 	}
 	if err := config.Save(cfg); err != nil {
 		return fmt.Errorf("saving config: %w", err)

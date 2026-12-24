@@ -296,7 +296,7 @@ func newDaemonCmd(eng, hostRT engine.Runtime) *cli.Command {
 							// Pull first: if this fails, the current VM stays.
 							image := cfg.SharedVM.Image
 							if image == "" {
-								image = defaultBaseLatestImage
+								image = config.Defaults().SharedVM.Image
 							}
 							fmt.Printf("Pulling %s...\n", image)
 							if err := hostRT.ImagePull(ctx, image, engine.ImagePullOpts{}); err != nil {

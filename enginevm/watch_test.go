@@ -2,6 +2,7 @@ package enginevm
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -93,6 +94,9 @@ func TestWatchFilesReportsChanges(t *testing.T) {
 	select {
 	case <-found:
 	case err := <-ended:
+		if errors.Is(err, errNoFSEvents) {
+			t.Skip("FSEvents is blocked here, e.g. by a sandbox")
+		}
 		t.Fatalf("watcher ended: %v", err)
 	case <-time.After(10 * time.Second):
 		t.Fatal("no event")

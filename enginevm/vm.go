@@ -194,17 +194,34 @@ func (v *VM) start(ctx context.Context, progress func(string)) error {
 		}
 	}
 	progress("Creating the Docker VM")
+	stderr, err := v.create(ctx, want, args)
+	if err != nil && strings.Contains(string(stderr), "content with digest") {
+		// Apple's image store lost a part of the image; inspecting it does not
+		// tell. Downloading it again repairs that.
+		progress("Downloading Docker Engine again, its image is damaged")
+		if err := v.pullImage(ctx); err != nil {
+			return err
+		}
+		stderr, err = v.create(ctx, want, args)
+	}
+	if err != nil {
+		return fmt.Errorf("creating the Docker VM: %s", errText(stderr, err))
+	}
+	return nil
+}
+
+// create runs the VM once and cleans up after a failure.
+func (v *VM) create(ctx context.Context, want string, args []string) (stderr []byte, err error) {
 	id := strconv.FormatInt(time.Now().UnixNano(), 36)
 	args = append([]string{"run", "--label", specLabel + "=" + want, "--label", "com.gocker.create-id=" + id}, args...)
-	if _, stderr, err := v.rt.Exec(ctx, args...); err != nil {
+	if _, stderr, err = v.rt.Exec(ctx, args...); err != nil {
 		// Only what this attempt made. If the name was taken after all, that
 		// is a VM in use.
 		if data, ierr := v.rt.ContainerInspect(ctx, v.Spec.Name()); ierr == nil && strings.Contains(string(data), id) {
 			_ = v.remove(ctx)
 		}
-		return fmt.Errorf("creating the Docker VM: %s", errText(stderr, err))
 	}
-	return nil
+	return stderr, err
 }
 
 // MountedShares returns the Mac directories that the existing VM has mounted.

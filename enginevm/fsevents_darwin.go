@@ -12,6 +12,8 @@ import (
 	"github.com/ebitengine/purego"
 )
 
+var errNoFSEvents = errors.New("FSEvents did not start")
+
 // WatchFiles is the main function of the file watcher, a process of its own:
 // it calls Apple's FSEvents without cgo, and a crash there must not take the
 // daemon down. It writes the path of each changed file below dirs to out,
@@ -80,7 +82,7 @@ func WatchFiles(dirs []string, in io.Reader, out io.Writer) error {
 	}
 	setQueue(stream, queueCreate("gocker.files", 0))
 	if !start(stream) {
-		return errors.New("FSEvents did not start")
+		return errNoFSEvents
 	}
 	_, err = io.Copy(io.Discard, in)
 	return err
