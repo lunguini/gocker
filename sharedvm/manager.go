@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -27,8 +28,8 @@ type Manager struct {
 	mounts map[string]string
 	name   string // VM container name
 
-	capOnce sync.Once
-	capArgs []string
+	nestOnce sync.Once
+	nestArgs []string
 }
 
 func NewManager(apple engine.Runtime, cfg config.SharedVM) *Manager {
@@ -79,21 +80,11 @@ func (m *Manager) EnsureRunningIfExists(ctx context.Context) (bool, error) {
 }
 
 func (m *Manager) ensureRunningIfExistsLocked(ctx context.Context) (bool, error) {
-	status := m.getContainerStatus(ctx)
-	switch status {
-	case "running":
-		m.syncMountsFromVM(ctx)
-		return true, nil
-	case "stopped":
-		fmt.Fprintln(os.Stderr, "Starting shared VM...")
-		if err := m.apple.ContainerStart(ctx, m.name); err != nil {
-			return false, fmt.Errorf("starting shared VM: %w", err)
-		}
-		m.updateState("running")
-		m.syncMountsFromVM(ctx)
-		return true, nil
+	status, err := m.settledStatus(ctx)
+	if err != nil || status == "" {
+		return false, err
 	}
-	return false, nil
+	return true, m.startLocked(ctx, status)
 }
 
 // EnsureRunning ensures the shared VM is running, creating it if needed.
@@ -104,98 +95,129 @@ func (m *Manager) EnsureRunning(ctx context.Context) error {
 }
 
 func (m *Manager) ensureRunningLocked(ctx context.Context) error {
-	status := m.getContainerStatus(ctx)
-	switch status {
-	case "running":
-		m.syncMountsFromVM(ctx)
-		return nil
-	case "stopped":
-		fmt.Fprintln(os.Stderr, "Starting shared VM...")
-		if err := m.apple.ContainerStart(ctx, m.name); err != nil {
-			return fmt.Errorf("starting shared VM: %w", err)
-		}
-		m.updateState("running")
-		m.syncMountsFromVM(ctx)
-		return nil
+	status, err := m.settledStatus(ctx)
+	if err != nil {
+		return err
 	}
-
-	// VM doesn't exist — create it.
-	// Double-check with a direct exec probe before destroying anything,
-	// in case inspect/parse failed but the VM is actually alive.
-	if _, _, probeErr := m.apple.Exec(ctx, "exec", m.name, "true"); probeErr == nil {
-		m.updateState("running")
-		return nil
+	if status != "" {
+		return m.startLocked(ctx, status)
 	}
 
 	fmt.Fprintln(os.Stderr, "Creating shared VM...")
-
-	// Clean up any orphaned VM. Safe now that we hold the per-VM lifecycle
-	// lock and have confirmed (fresh status + exec probe above) that no
-	// healthy VM answers to this name — this can no longer race a concurrent
-	// creator into deleting its healthy VM.
-	_ = m.apple.ContainerRemove(ctx, m.name, true)
-
-	args := m.buildCreateArgs()
-	if err := m.apple.ContainerRun(ctx, args, false); err != nil {
-		_ = m.apple.ContainerRemove(ctx, m.name, true)
+	if err := m.createLocked(ctx, m.mounts); err != nil {
 		return fmt.Errorf("creating shared VM: %w", err)
 	}
-
-	// Wait for the VM to be ready — the init script needs time to start
-	// containerd (and the gocker daemon) before we can exec into it.
-	ready := false
-	for range 30 {
-		if _, _, err := m.apple.Exec(ctx, "exec", m.name, "true"); err == nil {
-			ready = true
-			break
-		}
-		time.Sleep(time.Second)
-	}
-	if !ready {
-		_ = m.apple.ContainerRemove(ctx, m.name, true)
-		return fmt.Errorf("shared VM created but not responding — try again")
-	}
-
-	state := &VMState{
-		Name:    m.name,
-		Status:  "running",
-		Image:   m.config.Image,
-		Created: time.Now(),
-		Mounts:  m.mounts,
-	}
-	_ = SaveVMState(state)
-
 	fmt.Fprintln(os.Stderr, "Shared VM is ready")
 	return nil
 }
 
-func (m *Manager) buildCreateArgs() []string {
-	return m.buildCreateArgsWith(m.mounts)
+// startLocked brings an existing VM to a usable state.
+func (m *Manager) startLocked(ctx context.Context, status string) error {
+	if status == "stopped" {
+		fmt.Fprintln(os.Stderr, "Starting shared VM...")
+		if err := m.apple.ContainerStart(ctx, m.name); err != nil {
+			return fmt.Errorf("starting shared VM: %w", err)
+		}
+		if err := m.waitReady(ctx); err != nil {
+			return fmt.Errorf("starting shared VM: %w", err)
+		}
+		m.updateState("running")
+	}
+	m.syncMountsFromVM(ctx)
+	return nil
 }
 
-// capAddArgs returns ["--cap-add", "ALL"] when the container CLI supports
-// the flag. CLI 1.1.0 both introduced --cap-add and began confining
-// container processes to Docker's default capability set (no
-// CAP_SYS_ADMIN); the VM runs nested containerd, which needs full
-// capabilities to create overlayfs/bind mounts. Pre-1.1.0 CLIs granted
-// full capabilities implicitly and reject the unknown flag, so probe
-// `run --help` once per Manager. The VM itself remains the hardware
-// isolation boundary — full caps inside it match pre-1.1.0 behavior.
-func (m *Manager) capAddArgs() []string {
-	m.capOnce.Do(func() {
+// createLabel marks a VM with the attempt that created it, so cleanup after a
+// failed attempt can never remove a VM that already existed under the name.
+const createLabel = "com.gocker.create-id"
+
+// createLocked creates the VM and waits until it can serve commands. Images,
+// volumes and containers live inside the VM, so nothing is removed up front:
+// if the name turns out to be taken, creation fails and the VM is kept.
+func (m *Manager) createLocked(ctx context.Context, mounts map[string]string) error {
+	id := strconv.FormatInt(time.Now().UnixNano(), 36)
+	if err := m.apple.ContainerRun(ctx, m.buildCreateArgsWith(mounts, id), false); err != nil {
+		m.removeAttempt(ctx, id)
+		return err
+	}
+	if err := m.waitReady(ctx); err != nil {
+		m.removeAttempt(ctx, id)
+		return err
+	}
+	_ = SaveVMState(&VMState{
+		Name:    m.name,
+		Status:  "running",
+		Image:   m.config.Image,
+		Created: time.Now(),
+		Mounts:  mounts,
+	})
+	return nil
+}
+
+// removeAttempt cleans up after creation attempt id, and only that attempt.
+func (m *Manager) removeAttempt(ctx context.Context, id string) {
+	data, err := m.apple.ContainerInspect(ctx, m.name)
+	if err != nil || !strings.Contains(string(data), id) {
+		return
+	}
+	_ = m.apple.ContainerRemove(ctx, m.name, true)
+}
+
+// readyInterval is a variable so tests do not have to wait.
+var readyInterval = 500 * time.Millisecond
+
+// waitReady waits for containerd inside the VM. The VM accepts exec well
+// before its init script has containerd running, so probing with a no-op
+// command made the first command after every boot fail.
+func (m *Manager) waitReady(ctx context.Context) error {
+	for range 60 {
+		if _, _, err := m.apple.Exec(ctx, "exec", m.name, "nerdctl", "ps", "-q"); err == nil {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(readyInterval):
+		}
+	}
+	return errors.New("containerd inside the VM did not become ready")
+}
+
+// nestingArgs returns the create flags the VM needs to run containers of its
+// own. Apple's CLI confines container processes more tightly over time, and
+// rejects flags it does not know, so each one is only passed when `run --help`
+// (probed once per Manager) lists it:
+//   - 1.1.0 dropped to Docker's default capabilities; containerd needs all of
+//     them for overlayfs and bind mounts.
+//   - 1.2 made /proc/sys and others read-only and masked parts of /proc; the
+//     network setup of nested containers has to enable IP forwarding there.
+//
+// The VM itself remains the hardware isolation boundary.
+func (m *Manager) nestingArgs() []string {
+	m.nestOnce.Do(func() {
 		stdout, _, err := m.apple.Exec(context.Background(), "run", "--help")
-		if err == nil && strings.Contains(string(stdout), "--cap-add") {
-			m.capArgs = []string{"--cap-add", "ALL"}
+		if err != nil {
+			return
+		}
+		for _, f := range [][2]string{
+			{"--cap-add", "ALL"},
+			{"--read-only-path", "NONE"},
+			{"--masked-path", "NONE"},
+		} {
+			if strings.Contains(string(stdout), f[0]+" ") {
+				m.nestArgs = append(m.nestArgs, f[0], f[1])
+			}
 		}
 	})
-	return m.capArgs
+	return m.nestArgs
 }
 
-func (m *Manager) buildCreateArgsWith(mounts map[string]string) []string {
+func (m *Manager) buildCreateArgsWith(mounts map[string]string, createID string) []string {
 	var args []string
 	args = append(args, "-d")
 	args = append(args, "--name", m.name)
-	args = append(args, m.capAddArgs()...)
+	args = append(args, "--label", createLabel+"="+createID)
+	args = append(args, m.nestingArgs()...)
 
 	memory := normalizeMemory(m.config.Memory)
 	args = append(args, "-m", memory)
@@ -230,36 +252,113 @@ func (m *Manager) Stop(ctx context.Context) error {
 // Remove force-removes the shared VM and cleans up state.
 func (m *Manager) Remove(ctx context.Context) error {
 	return fsutil.WithLock(lifecycleLockPath(m.name), func() error {
-		if err := m.apple.ContainerRemove(ctx, m.name, true); err != nil {
-			fmt.Fprintf(os.Stderr, "Warning: %v\n", err)
-		}
-		_ = DeleteVMState()
-		fmt.Println("Shared VM removed")
-		return nil
+		return m.removeLocked(ctx)
 	})
 }
 
-// Status returns the current VM status: "running", "stopped", or "".
-func (m *Manager) Status(ctx context.Context) string {
-	return m.getContainerStatus(ctx)
+func (m *Manager) removeLocked(ctx context.Context) error {
+	if err := m.apple.ContainerRemove(ctx, m.name, true); err != nil && !isMissing(err) {
+		return fmt.Errorf("removing shared VM: %w", err)
+	}
+	_ = DeleteVMState(m.name)
+	fmt.Println("Shared VM removed")
+	return nil
 }
 
-func (m *Manager) getContainerStatus(ctx context.Context) string {
+// ReleaseIfIdle frees a per-project VM after `compose down`. Several projects
+// can share one VM and named volumes must survive `down`, so the VM is only
+// removed when it verifiably holds neither containers nor volumes. With
+// leftovers but nothing running it is stopped, which frees its memory.
+func (m *Manager) ReleaseIfIdle(ctx context.Context) error {
+	return fsutil.WithLock(lifecycleLockPath(m.name), func() error {
+		status, err := m.settledStatus(ctx)
+		if err != nil || status != "running" {
+			return err
+		}
+		c, err := m.contents(ctx)
+		switch {
+		case err != nil:
+			return fmt.Errorf("checking what is left in the compose VM (keeping it): %w", err)
+		case c.running > 0:
+			return nil
+		case c.stopped > 0 || c.volumes > 0:
+			return m.Stop(ctx)
+		default:
+			return m.removeLocked(ctx)
+		}
+	})
+}
+
+// Status returns the current VM status for display: "running", "stopped",
+// "stopping", "unknown", or "" when it does not exist.
+func (m *Manager) Status(ctx context.Context) string {
+	status, err := m.resolveStatus(ctx)
+	if err != nil {
+		return "unknown"
+	}
+	return status
+}
+
+// isMissing reports whether err says the container does not exist.
+func isMissing(err error) bool {
+	if errors.Is(err, engine.ErrNotFound) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "not found") || strings.Contains(msg, "no such")
+}
+
+// resolveStatus returns "running", "stopped", "stopping", or "" when the VM
+// verifiably does not exist. Anything it cannot tell is an error, never "":
+// reading a failed inspect as "missing" is how a healthy VM, with every image
+// and volume in it, used to be deleted and recreated.
+func (m *Manager) resolveStatus(ctx context.Context) (string, error) {
 	data, err := m.apple.ContainerInspect(ctx, m.name)
 	if err != nil {
-		// Inspect failed — could be transient. If state file says running,
-		// probe with a lightweight exec to avoid nuking a healthy VM.
-		if state, _ := LoadVMState(); state != nil && state.Status == "running" {
-			if _, _, probeErr := m.apple.Exec(ctx, "exec", m.name, "true"); probeErr == nil {
-				return "running"
-			}
+		if isMissing(err) {
+			return "", nil
 		}
-		return ""
+		if m.answers(ctx) {
+			return "running", nil
+		}
+		return "", fmt.Errorf("cannot determine the state of VM %q, leaving it untouched: %w", m.name, err)
 	}
-	if status := jsonx.InspectStatus(data); status != "" {
-		return status
+	// Apple's inspect exits 0 with an empty array for unknown names.
+	switch strings.TrimSpace(string(data)) {
+	case "", "[]", "null":
+		return "", nil
 	}
-	return "unknown"
+	status := strings.ToLower(jsonx.InspectStatus(data))
+	switch status {
+	case "running", "stopped", "stopping":
+		return status, nil
+	}
+	if m.answers(ctx) {
+		return "running", nil
+	}
+	return "", fmt.Errorf("VM %q is in unexpected state %q, leaving it untouched", m.name, status)
+}
+
+// answers reports whether the VM runs a trivial command.
+func (m *Manager) answers(ctx context.Context) bool {
+	_, _, err := m.apple.Exec(ctx, "exec", m.name, "true")
+	return err == nil
+}
+
+// settledStatus is resolveStatus, waiting out a VM that is shutting down.
+func (m *Manager) settledStatus(ctx context.Context) (string, error) {
+	for range 60 {
+		status, err := m.resolveStatus(ctx)
+		if err != nil || status != "stopping" {
+			return status, err
+		}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(readyInterval):
+		}
+	}
+	return "", fmt.Errorf("VM %q is still shutting down, try again", m.name)
 }
 
 // VMIP returns the shared VM's IP address, or "" if unavailable.
@@ -278,7 +377,11 @@ func (m *Manager) VMIP(ctx context.Context) string {
 	if raw == nil {
 		return ""
 	}
-	networks, _ := raw["networks"].([]any)
+	// CLI 1.1.0 moved networks under "status".
+	networks, ok := raw["networks"].([]any)
+	if status, isObj := raw["status"].(map[string]any); !ok && isObj {
+		networks, _ = status["networks"].([]any)
+	}
 	if len(networks) == 0 {
 		return ""
 	}
@@ -326,108 +429,108 @@ func (m *Manager) expandMountsLocked(ctx context.Context, paths []string) error 
 		return nil
 	}
 
-	// Recreation destroys everything inside the VM. If it holds any state,
-	// require consent before proceeding.
-	if summary, hasState := m.vmStateSummary(ctx); hasState {
-		if err := confirmDestructiveRecreate(summary); err != nil {
-			return err
-		}
+	status, err := m.settledStatus(ctx)
+	if err != nil {
+		return err
+	}
+	if err := m.confirmDiscard(ctx, status, "recreating the shared VM to add a bind mount"); err != nil {
+		return err
 	}
 
-	fmt.Fprintf(os.Stderr, "Recreating shared VM to add mount(s): %v\n", needed)
-
-	// Compute the expanded mount set *without* mutating m.mounts yet — if the
-	// recreate fails, the map must still reflect the surviving VM's coverage.
+	// Compute the expanded mount set *without* mutating m.mounts yet: if the
+	// recreate fails, the map must not claim coverage the VM doesn't have.
 	newMounts := make(map[string]string, len(m.mounts)+len(needed))
 	maps.Copy(newMounts, m.mounts)
 	for _, p := range needed {
 		newMounts[p] = "/host" + p
 	}
 
-	// Stop and remove existing VM
-	_ = m.apple.ContainerStop(ctx, m.name)
-	_ = m.apple.ContainerRemove(ctx, m.name, true)
-
-	// Recreate with expanded mounts
-	args := m.buildCreateArgsWith(newMounts)
-	if err := m.apple.ContainerRun(ctx, args, false); err != nil {
-		_ = m.apple.ContainerRemove(ctx, m.name, true)
+	if status != "" {
+		fmt.Fprintf(os.Stderr, "Recreating shared VM to add mount(s): %v\n", needed)
+		_ = m.apple.ContainerStop(ctx, m.name)
+		if err := m.apple.ContainerRemove(ctx, m.name, true); err != nil && !isMissing(err) {
+			return fmt.Errorf("removing shared VM to expand its mounts: %w", err)
+		}
+	}
+	if err := m.createLocked(ctx, newMounts); err != nil {
 		return fmt.Errorf("recreating shared VM with expanded mounts: %w", err)
 	}
-
-	// Wait for readiness
-	ready := false
-	for range 30 {
-		if _, _, err := m.apple.Exec(ctx, "exec", m.name, "true"); err == nil {
-			ready = true
-			break
-		}
-		time.Sleep(time.Second)
-	}
-	if !ready {
-		_ = m.apple.ContainerRemove(ctx, m.name, true)
-		return fmt.Errorf("shared VM recreated but not responding")
-	}
-
-	// Recreate succeeded — now it is safe to adopt the expanded mount set.
 	m.mounts = newMounts
-
-	// Persist state with new mounts
-	state := &VMState{
-		Name:    m.name,
-		Status:  "running",
-		Image:   m.config.Image,
-		Created: time.Now(),
-		Mounts:  m.mounts,
-	}
-	_ = SaveVMState(state)
 
 	fmt.Fprintln(os.Stderr, "Shared VM is ready")
 	return nil
 }
 
-// vmStateSummary reports whether the shared VM currently holds any state that
-// a recreate would destroy, along with a human-readable summary for the
-// confirmation prompt. It counts running + stopped containers and images
-// *inside* the VM via nerdctl (not Apple-host-level containers, which would
-// include the shared VM itself). A probe failure is treated as "no state" so a
-// dead/absent VM doesn't block expansion.
-func (m *Manager) vmStateSummary(ctx context.Context) (string, bool) {
-	running := m.countVMLines(ctx, "ps", "-q")
-	stopped := max(m.countVMLines(ctx, "ps", "-a", "-q")-running, 0)
-	images := m.countVMLines(ctx, "images", "-q")
-	if running == 0 && stopped == 0 && images == 0 {
-		return "", false
+// ConfirmDiscard asks for consent before action (e.g. "updating the shared
+// VM") destroys what the VM holds. See confirmConsent for the policy.
+func (m *Manager) ConfirmDiscard(ctx context.Context, action string) error {
+	status, err := m.settledStatus(ctx)
+	if err != nil {
+		return err
 	}
-	return fmt.Sprintf("%d running container(s), %d stopped container(s), %d image(s)", running, stopped, images), true
+	return m.confirmDiscard(ctx, status, action)
 }
 
-// countVMLines runs `nerdctl <args>` inside the VM and counts non-empty output
-// lines. Returns 0 on any error (VM unreachable, command failed).
-func (m *Manager) countVMLines(ctx context.Context, args ...string) int {
-	execArgs := append([]string{"exec", m.name, "nerdctl"}, args...)
-	stdout, _, err := m.apple.Exec(ctx, execArgs...)
-	if err != nil {
-		return 0
+func (m *Manager) confirmDiscard(ctx context.Context, status, action string) error {
+	if status == "" {
+		return nil // no VM, nothing to lose
 	}
-	n := 0
-	for line := range strings.SplitSeq(string(stdout), "\n") {
-		if strings.TrimSpace(line) != "" {
-			n++
+	summary := "its contents could not be checked"
+	if status == "running" {
+		if c, err := m.contents(ctx); err == nil {
+			if c == (vmContents{}) {
+				return nil
+			}
+			summary = c.String()
 		}
 	}
-	return n
+	return confirmConsent(action, summary)
 }
 
-// confirmDestructiveRecreate enforces the consent policy documented on
-// ExpandMounts. summary describes what would be destroyed.
-func confirmDestructiveRecreate(summary string) error {
+// vmContents counts what a recreate would destroy.
+type vmContents struct{ running, stopped, images, volumes int }
+
+func (c vmContents) String() string {
+	return fmt.Sprintf("%d running container(s), %d stopped container(s), %d image(s), %d volume(s)", c.running, c.stopped, c.images, c.volumes)
+}
+
+// contents counts containers, images and volumes *inside* the VM. An error
+// means "unknown" and must never be read as "empty".
+func (m *Manager) contents(ctx context.Context) (vmContents, error) {
+	// A hung containerd must not hang the caller, which holds the lock.
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+
+	var c vmContents
+	var all int
+	for _, q := range []struct {
+		dst  *int
+		args []string
+	}{
+		{&c.running, []string{"ps", "-q"}},
+		{&all, []string{"ps", "-a", "-q"}},
+		{&c.images, []string{"images", "-q"}},
+		{&c.volumes, []string{"volume", "ls", "-q"}},
+	} {
+		stdout, stderr, err := m.apple.Exec(ctx, append([]string{"exec", m.name, "nerdctl"}, q.args...)...)
+		if err != nil {
+			return vmContents{}, wrapExecErr(stderr, err)
+		}
+		*q.dst = len(strings.Fields(string(stdout)))
+	}
+	c.stopped = max(all-c.running, 0)
+	return c, nil
+}
+
+// confirmConsent enforces the consent policy documented on ExpandMounts.
+// summary describes what action would destroy.
+func confirmConsent(action, summary string) error {
 	if v := strings.TrimSpace(os.Getenv("GOCKER_ASSUME_YES")); v != "" {
 		return nil
 	}
-	msg := fmt.Sprintf("recreating the shared VM to add a bind mount will destroy everything inside it (%s)", summary)
+	msg := fmt.Sprintf("%s will destroy everything inside it (%s)", action, summary)
 	if !termx.StdinIsTTY() {
-		return fmt.Errorf("%s. Refusing without confirmation: re-run in a terminal to confirm, set GOCKER_ASSUME_YES=1, or add the path to sharedVM.workspaceDirs in ~/.gocker/config.yaml", msg)
+		return fmt.Errorf("%s. Refusing without confirmation: re-run in a terminal to confirm, or set GOCKER_ASSUME_YES=1", msg)
 	}
 	fmt.Fprintf(os.Stderr, "Warning: %s.\nProceed? [y/N]: ", msg)
 	reader := bufio.NewReader(os.Stdin)
@@ -436,7 +539,7 @@ func confirmDestructiveRecreate(summary string) error {
 	case "y", "yes":
 		return nil
 	default:
-		return fmt.Errorf("aborted: shared VM not recreated")
+		return errors.New("aborted: shared VM left untouched")
 	}
 }
 
@@ -504,7 +607,7 @@ func normalizeMemory(mem string) string {
 }
 
 func (m *Manager) updateState(status string) {
-	state, _ := LoadVMState()
+	state, _ := LoadVMState(m.name)
 	if state == nil {
 		state = &VMState{Name: m.name, Image: m.config.Image, Created: time.Now()}
 	}

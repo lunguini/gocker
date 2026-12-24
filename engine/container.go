@@ -14,11 +14,11 @@ import (
 func (e *Engine) ContainerRun(ctx context.Context, args []string, interactive bool) error {
 	cmdArgs := append([]string{"run"}, args...)
 	if interactive {
-		return e.ExecInteractive(ctx, cmdArgs...)
+		return AsExitError(e.ExecInteractive(ctx, cmdArgs...))
 	}
 	stderr, err := execPassthrough(ctx, e.Binary, cmdArgs...)
 	if err != nil {
-		return cliError(stderr, err)
+		return AsExitError(cliError(stderr, err))
 	}
 	return nil
 }
@@ -203,14 +203,14 @@ func (e *Engine) containerExists(ctx context.Context, nameOrID string) bool {
 	return trimmed != "" && trimmed != "[]" && trimmed != "null"
 }
 
-func (e *Engine) ContainerExec(ctx context.Context, nameOrID string, args []string, interactive bool) error {
-	cmdArgs := append([]string{"exec", nameOrID}, args...)
-	if interactive {
-		return e.ExecInteractive(ctx, cmdArgs...)
+func (e *Engine) ContainerExec(ctx context.Context, nameOrID string, opts ExecOptions, command []string) error {
+	cmdArgs := execArgs(nameOrID, opts, command)
+	if opts.Attached() {
+		return AsExitError(e.ExecInteractive(ctx, cmdArgs...))
 	}
 	stderr, err := execPassthrough(ctx, e.Binary, cmdArgs...)
 	if err != nil {
-		return cliError(stderr, err)
+		return AsExitError(cliError(stderr, err))
 	}
 	return nil
 }

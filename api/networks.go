@@ -6,6 +6,10 @@ import (
 )
 
 func (s *Server) handleNetworkList(w http.ResponseWriter, r *http.Request) {
+	filt, ok := listFiltersFor(w, r, "label", "name", "id", "driver")
+	if !ok {
+		return
+	}
 	networks, err := s.eng.NetworkList(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -14,6 +18,9 @@ func (s *Server) handleNetworkList(w http.ResponseWriter, r *http.Request) {
 
 	var result []NetworkJSON
 	for _, n := range networks {
+		if !filt.matchNamed(n.Name, n.ID, n.Driver, n.Labels) {
+			continue
+		}
 		labels := n.Labels
 		if labels == nil {
 			labels = map[string]string{}

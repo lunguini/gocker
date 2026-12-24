@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/lunguini/gocker/engine"
@@ -66,6 +68,24 @@ var supportedRunFlags = map[string]runFlagSpec{
 	"cpus":        {runFlagValue, "--cpus"},
 	"memory":      {runFlagValue, "-m"},
 	"label":       {runFlagValue, "--label"},
+	"user":        {runFlagValue, "-u"},
+	"entrypoint":  {runFlagValue, "--entrypoint"},
+	"mount":       {runFlagValue, "--mount"},
+	"tmpfs":       {runFlagValue, "--tmpfs"},
+	"read-only":   {runFlagBool, "--read-only"},
+	"cap-add":     {runFlagValue, "--cap-add"},
+	"cap-drop":    {runFlagValue, "--cap-drop"},
+	"dns":         {runFlagValue, "--dns"},
+	"dns-option":  {runFlagValue, "--dns-option"},
+	"dns-search":  {runFlagValue, "--dns-search"},
+	"shm-size":    {runFlagValue, "--shm-size"},
+	"ulimit":      {runFlagValue, "--ulimit"},
+}
+
+// runFlagAliases maps Docker's alternative spellings to the names above.
+var runFlagAliases = map[string]string{
+	"net":     "network",
+	"dns-opt": "dns-option",
 }
 
 // runFlagShorts maps single-character short flags to their long name.
@@ -80,6 +100,7 @@ var runFlagShorts = map[byte]string{
 	'm': "memory",
 	'h': "hostname",
 	'l': "label",
+	'u': "user",
 }
 
 // knownUnsupportedRunFlags are mainstream Docker `run` flags gocker doesn't
@@ -87,47 +108,88 @@ var runFlagShorts = map[byte]string{
 // accepted and dropped with a warning rather than causing a hard error, per
 // the docker-alias contract in CLAUDE.md. The int is the flag's arity (0 or
 // 1) so we consume the right number of following arguments.
+//
+// Keep this complete: an unlisted flag is assumed to take no value, so its
+// value would be mistaken for the image name.
 var knownUnsupportedRunFlags = map[string]int{
-	"user":                1,
-	"entrypoint":          1,
-	"add-host":            1,
-	"pull":                1,
-	"cap-add":             1,
-	"cap-drop":            1,
-	"init":                0,
-	"dns":                 1,
-	"dns-option":          1,
-	"dns-search":          1,
-	"detach-keys":         1,
-	"health-cmd":          1,
-	"health-interval":     1,
-	"health-timeout":      1,
-	"health-retries":      1,
-	"health-start-period": 1,
-	"security-opt":        1,
-	"privileged":          0,
-	"read-only":           0,
-	"ipc":                 1,
-	"pid":                 1,
-	"shm-size":            1,
-	"device":              1,
-	"expose":              1,
-	"link":                1,
-	"ulimit":              1,
-	"log-driver":          1,
-	"log-opt":             1,
-	"memory-swap":         1,
-	"cpu-shares":          1,
-	"sig-proxy":           0,
-	"stop-signal":         1,
-	"stop-timeout":        1,
-	"tmpfs":               1,
-	"cidfile":             1,
-	"gpus":                1,
+	"add-host":              1,
+	"annotation":            1,
+	"attach":                1,
+	"blkio-weight":          1,
+	"blkio-weight-device":   1,
+	"cgroup-parent":         1,
+	"cgroupns":              1,
+	"cidfile":               1,
+	"cpu-period":            1,
+	"cpu-quota":             1,
+	"cpu-rt-period":         1,
+	"cpu-rt-runtime":        1,
+	"cpu-shares":            1,
+	"cpuset-cpus":           1,
+	"cpuset-mems":           1,
+	"detach-keys":           1,
+	"device":                1,
+	"device-cgroup-rule":    1,
+	"device-read-bps":       1,
+	"device-read-iops":      1,
+	"device-write-bps":      1,
+	"device-write-iops":     1,
+	"disable-content-trust": 0,
+	"domainname":            1,
+	"expose":                1,
+	"gpus":                  1,
+	"group-add":             1,
+	"health-cmd":            1,
+	"health-interval":       1,
+	"health-retries":        1,
+	"health-start-interval": 1,
+	"health-start-period":   1,
+	"health-timeout":        1,
+	"init":                  0,
+	"ip":                    1,
+	"ip6":                   1,
+	"ipc":                   1,
+	"isolation":             1,
+	"kernel-memory":         1,
+	"label-file":            1,
+	"link":                  1,
+	"link-local-ip":         1,
+	"log-driver":            1,
+	"log-opt":               1,
+	"mac-address":           1,
+	"memory-reservation":    1,
+	"memory-swap":           1,
+	"memory-swappiness":     1,
+	"net-alias":             1,
+	"network-alias":         1,
+	"no-healthcheck":        0,
+	"oom-kill-disable":      0,
+	"oom-score-adj":         1,
+	"pid":                   1,
+	"pids-limit":            1,
+	"privileged":            0,
+	"publish-all":           0,
+	"pull":                  1,
+	"quiet":                 0,
+	"runtime":               1,
+	"security-opt":          1,
+	"sig-proxy":             0,
+	"stop-signal":           1,
+	"stop-timeout":          1,
+	"storage-opt":           1,
+	"sysctl":                1,
+	"use-api-socket":        0,
+	"userns":                1,
+	"uts":                   1,
+	"volume-driver":         1,
+	"volumes-from":          1,
 }
 
 var knownUnsupportedRunShorts = map[byte]string{
-	'u': "user",
+	'a': "attach",
+	'c': "cpu-shares",
+	'P': "publish-all",
+	'q': "quiet",
 }
 
 // parseRunArgs manually parses `gocker run` arguments (SkipFlagParsing is
@@ -165,6 +227,9 @@ func parseRunArgs(args []string) ([]string, bool, error) {
 				name = name[:eq]
 				hasInline = true
 			}
+			if full, ok := runFlagAliases[name]; ok {
+				name = full
+			}
 
 			if spec, ok := supportedRunFlags[name]; ok {
 				val := inlineVal
@@ -174,6 +239,19 @@ func parseRunArgs(args []string) ([]string, bool, error) {
 						return nil, false, fmt.Errorf("--%s requires a value", name)
 					}
 					val = v
+				}
+				if spec.kind == runFlagBool && hasInline {
+					on, err := strconv.ParseBool(inlineVal)
+					if err != nil {
+						return nil, false, fmt.Errorf("invalid value %q for --%s", inlineVal, name)
+					}
+					if !on {
+						i++
+						continue
+					}
+				}
+				if name == "volume" {
+					val = absVolumeSource(val)
 				}
 				switch name {
 				case "interactive", "tty":
@@ -275,6 +353,9 @@ func parseShortRunFlag(arg string, args []string, i *int, out *[]string) (bool, 
 				}
 				val = args[*i]
 			}
+			if long == "volume" {
+				val = absVolumeSource(val)
+			}
 			if long == "env-file" {
 				envs, err := readEnvFile(val)
 				if err != nil {
@@ -292,7 +373,9 @@ func parseShortRunFlag(arg string, args []string, i *int, out *[]string) (bool, 
 
 		if long, ok := knownUnsupportedRunShorts[c]; ok {
 			fmt.Fprintf(os.Stderr, "Warning: -%c (--%s) is not supported by gocker yet (ignored)\n", c, long)
-			// Assume arity 1 for unsupported value shorts (matches -u <user>).
+			if knownUnsupportedRunFlags[long] == 0 {
+				continue
+			}
 			if pos+1 >= len(chars) {
 				*i++
 			}
@@ -307,6 +390,21 @@ func parseShortRunFlag(arg string, args []string, i *int, out *[]string) (bool, 
 
 	*i++
 	return interactive, nil
+}
+
+// absVolumeSource makes a relative bind source ("./data:/data") absolute, like
+// the docker CLI does. The backend would read it as a volume name, or resolve
+// it against a directory inside the VM.
+func absVolumeSource(spec string) string {
+	source, rest, ok := strings.Cut(spec, ":")
+	if !ok || (source != "." && source != ".." && !strings.HasPrefix(source, "./") && !strings.HasPrefix(source, "../")) {
+		return spec
+	}
+	abs, err := filepath.Abs(source)
+	if err != nil {
+		return spec
+	}
+	return abs + ":" + rest
 }
 
 func readEnvFile(path string) ([]string, error) {

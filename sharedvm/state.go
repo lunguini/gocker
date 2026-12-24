@@ -4,12 +4,21 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/lunguini/gocker/internal/fsutil"
 )
 
 const vmName = "gocker-shared"
+
+// ComposeVMPrefix names the per-project VMs used by compose in full isolation.
+const ComposeVMPrefix = "gocker-compose-"
+
+// IsVMName reports whether a container name belongs to a gocker-managed VM.
+func IsVMName(name string) bool {
+	return name == vmName || strings.HasPrefix(name, ComposeVMPrefix)
+}
 
 // VMState tracks the persistent shared VM.
 type VMState struct {
@@ -24,8 +33,13 @@ var stateDir = func() string {
 	return filepath.Join(fsutil.HomeDir(), ".gocker", "sharedvm")
 }
 
-var statePath = func() string {
-	return filepath.Join(stateDir(), "state.json")
+// statePath is per VM: full isolation runs one VM per compose project next to
+// the shared one, and they must not overwrite each other's state.
+func statePath(name string) string {
+	if name == vmName {
+		return filepath.Join(stateDir(), "state.json")
+	}
+	return filepath.Join(stateDir(), name+".state.json")
 }
 
 func lockPath() string {
@@ -49,12 +63,12 @@ func SaveVMState(s *VMState) error {
 		if err != nil {
 			return err
 		}
-		return fsutil.WriteFileAtomic(statePath(), data, 0644)
+		return fsutil.WriteFileAtomic(statePath(s.Name), data, 0644)
 	})
 }
 
-func LoadVMState() (*VMState, error) {
-	data, err := os.ReadFile(statePath())
+func LoadVMState(name string) (*VMState, error) {
+	data, err := os.ReadFile(statePath(name))
 	if err != nil {
 		return nil, err
 	}
@@ -65,8 +79,13 @@ func LoadVMState() (*VMState, error) {
 	return &s, nil
 }
 
-func DeleteVMState() error {
+// DeleteVMState removes one VM's state file. It must leave the directory
+// alone: the lock files in it may be held by other processes.
+func DeleteVMState(name string) error {
 	return fsutil.WithLock(lockPath(), func() error {
-		return os.RemoveAll(stateDir())
+		if err := os.Remove(statePath(name)); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
 	})
 }

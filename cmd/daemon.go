@@ -60,7 +60,11 @@ func daemonProcessLooksLikeGocker(pid int) bool {
 	return strings.Contains(name, "gocker")
 }
 
-func newDaemonCmd(eng engine.Runtime) *cli.Command {
+// newDaemonCmd takes both runtimes: the API serves eng (which may proxy into
+// the shared VM), while the VM itself can only be managed through hostRT.
+// Managing the VM through eng sent the commands into the VM they were about,
+// and `vm rm` / `vm update` deadlocked on the VM's own lifecycle lock.
+func newDaemonCmd(eng, hostRT engine.Runtime) *cli.Command {
 	return &cli.Command{
 		Name:  "daemon",
 		Usage: "Manage the gocker API daemon",
@@ -192,7 +196,7 @@ func newDaemonCmd(eng engine.Runtime) *cli.Command {
 					// Show shared VM status if configured
 					cfg := config.Load()
 					if cfg.Isolation == "hybrid" || cfg.Isolation == "shared" {
-						vmMgr := sharedvm.NewManager(eng, cfg.SharedVM)
+						vmMgr := sharedvm.NewManager(hostRT, cfg.SharedVM)
 						vmStatus := vmMgr.Status(ctx)
 						if vmStatus == "" {
 							vmStatus = "not created"
@@ -211,7 +215,7 @@ func newDaemonCmd(eng engine.Runtime) *cli.Command {
 						Usage: "Show shared VM status",
 						Action: func(ctx context.Context, cmd *cli.Command) error {
 							cfg := config.Load()
-							vmMgr := sharedvm.NewManager(eng, cfg.SharedVM)
+							vmMgr := sharedvm.NewManager(hostRT, cfg.SharedVM)
 							status := vmMgr.Status(ctx)
 							if status == "" {
 								fmt.Println("Shared VM is not created")
@@ -227,7 +231,7 @@ func newDaemonCmd(eng engine.Runtime) *cli.Command {
 						Usage: "Stop the shared VM",
 						Action: func(ctx context.Context, cmd *cli.Command) error {
 							cfg := config.Load()
-							vmMgr := sharedvm.NewManager(eng, cfg.SharedVM)
+							vmMgr := sharedvm.NewManager(hostRT, cfg.SharedVM)
 							return vmMgr.Stop(ctx)
 						},
 					},
@@ -236,7 +240,10 @@ func newDaemonCmd(eng engine.Runtime) *cli.Command {
 						Usage: "Remove the shared VM",
 						Action: func(ctx context.Context, cmd *cli.Command) error {
 							cfg := config.Load()
-							vmMgr := sharedvm.NewManager(eng, cfg.SharedVM)
+							vmMgr := sharedvm.NewManager(hostRT, cfg.SharedVM)
+							if err := vmMgr.ConfirmDiscard(ctx, "removing the shared VM"); err != nil {
+								return err
+							}
 							return vmMgr.Remove(ctx)
 						},
 					},
@@ -245,20 +252,24 @@ func newDaemonCmd(eng engine.Runtime) *cli.Command {
 						Usage: "Pull the latest base image and recreate the shared VM",
 						Action: func(ctx context.Context, cmd *cli.Command) error {
 							cfg := config.Load()
-							vmMgr := sharedvm.NewManager(eng, cfg.SharedVM)
+							vmMgr := sharedvm.NewManager(hostRT, cfg.SharedVM)
 
-							// Remove existing VM
-							fmt.Println("Removing shared VM...")
-							_ = vmMgr.Remove(ctx)
+							if err := vmMgr.ConfirmDiscard(ctx, "updating the shared VM"); err != nil {
+								return err
+							}
 
-							// Pull latest base image via the host runtime
+							// Pull first: if this fails, the current VM stays.
 							image := cfg.SharedVM.Image
 							if image == "" {
-								image = "docker.io/adyjay/gocker:base-latest"
+								image = defaultBaseLatestImage
 							}
 							fmt.Printf("Pulling %s...\n", image)
-							if err := eng.ImagePull(ctx, image, engine.ImagePullOpts{}); err != nil {
+							if err := hostRT.ImagePull(ctx, image, engine.ImagePullOpts{}); err != nil {
 								return fmt.Errorf("pulling base image: %w", err)
+							}
+
+							if err := vmMgr.Remove(ctx); err != nil {
+								return err
 							}
 
 							// Recreate VM

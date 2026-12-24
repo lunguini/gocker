@@ -39,7 +39,7 @@ type Runtime interface {
 	ContainerStop(ctx context.Context, nameOrID string) error
 	ContainerStart(ctx context.Context, nameOrID string) error
 	ContainerRemove(ctx context.Context, nameOrID string, force bool) error
-	ContainerExec(ctx context.Context, nameOrID string, args []string, interactive bool) error
+	ContainerExec(ctx context.Context, nameOrID string, opts ExecOptions, command []string) error
 	ContainerLogs(ctx context.Context, nameOrID string, opts LogsOptions) error
 	ContainerInspect(ctx context.Context, nameOrID string) ([]byte, error)
 

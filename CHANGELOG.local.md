@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### Stop the harm (data loss, exit codes, dropped options)
+
+- fix: a failed status check no longer deletes and recreates the shared VM; symlinked paths such as /tmp no longer trigger a recreate
+- fix: `compose down` in full isolation keeps the VM while other projects or named volumes are in it
+- fix: `daemon vm rm` and `daemon vm update` work in shared/hybrid mode, ask first, and pull before removing
+- fix: prune never removes gocker's VMs or sandboxes
+- change: prune asks for confirmation; scripts need `-f`
+- fix: `sandbox run` never deletes a live sandbox or an unrelated container; a sandbox survives a failing agent
+- fix: `run` and `exec` return the container's exit code
+- fix: `run` applies --user, --entrypoint, --mount, --tmpfs, --read-only, --cap-add/--cap-drop, --dns*, --shm-size, --ulimit; unsupported flags no longer swallow the image name
+- fix: `exec -it`, `-i`, `-u`, `-e` and `sandbox attach` work in full isolation
+- fix: API create works with a command in full isolation and applies Mounts, User, capabilities and read-only
+- change: API list endpoints reject unsupported filters instead of returning everything
+- fix: compose accepts relative `-f` paths, `logs -f`, and passes env values through unchanged
+- fix: the first command after a VM restart waits for containerd; `daemon stop` ends with streams open
+- fix: release builds use `base-latest`
+- fix: shared mode and compose work on Apple container 1.2 and later (/proc/sys became read-only)
+- feat: `gocker setup --update` updates Apple container (Homebrew or signed package)
+- feat: `doctor` warns about Apple container versions with known security issues
+
 ### Harness compatibility (TTY-aware sandbox + dynamic mount expansion)
 
 - fix: `gocker sandbox run` no longer fails with ENODEV when invoked without a TTY (e.g., from external harnesses like Crush)

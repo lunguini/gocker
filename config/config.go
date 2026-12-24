@@ -11,10 +11,11 @@ import (
 	"github.com/lunguini/gocker/internal/fsutil"
 )
 
-// cleanSemverTag matches exactly vX.Y.Z with no pre-release / build suffix.
+// cleanSemverTag matches exactly X.Y.Z with no pre-release / build suffix. The
+// "v" is optional: goreleaser injects {{.Version}}, which drops it.
 // git describe on a commit ahead of the tag appends -<n>-g<sha>; on a dirty
 // tree, -dirty — both fail this match and are treated as dev builds.
-var cleanSemverTag = regexp.MustCompile(`^v\d+\.\d+\.\d+$`)
+var cleanSemverTag = regexp.MustCompile(`^v?\d+\.\d+\.\d+$`)
 
 // IsDevVersion reports whether the given ldflags-injected version string
 // represents a non-release build. Used to pick :base-dev over :base-latest

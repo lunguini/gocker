@@ -27,7 +27,8 @@ const (
 )
 
 type ghRelease struct {
-	Assets []ghAsset `json:"assets"`
+	TagName string    `json:"tag_name"`
+	Assets  []ghAsset `json:"assets"`
 }
 
 type ghAsset struct {
@@ -48,8 +49,15 @@ func newSetupCmd(eng engine.Runtime) *cli.Command {
 				Name:  "yes",
 				Usage: "Non-interactive mode: use CI-friendly defaults (shared isolation), skip shell/docker-context prompts",
 			},
+			&cli.BoolFlag{
+				Name:  "update",
+				Usage: "Only update Apple Container to the latest release",
+			},
 		},
 		Action: func(ctx context.Context, cmd *cli.Command) error {
+			if cmd.Bool("update") {
+				return updateContainer(ctx, eng, cmd.Bool("yes"))
+			}
 			return runSetup(ctx, eng, cmd.Bool("yes"))
 		},
 	}
@@ -92,7 +100,11 @@ func runSetup(ctx context.Context, eng engine.Runtime, nonInteractive bool) erro
 			return err
 		}
 	} else {
-		fmt.Println("OK")
+		installed := checkCLIVersion(cliVersionOutput(ctx, eng.BinaryPath()))
+		fmt.Println(installed.detail)
+		if installed.status != statusOK {
+			fmt.Println("Run 'gocker setup --update' to update it.")
+		}
 	}
 
 	// Step 4: Run container system start
@@ -125,76 +137,102 @@ func runSetup(ctx context.Context, eng engine.Runtime, nonInteractive bool) erro
 }
 
 func installContainer(ctx context.Context) error {
-	fmt.Println("Downloading Apple Container from GitHub releases...")
+	release, err := latestContainerRelease(ctx)
+	if err != nil {
+		return err
+	}
+	pkg, err := downloadInstaller(ctx, release)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(pkg) }()
+	return runInstaller(ctx, pkg)
+}
 
+// latestContainerRelease looks up Apple Container's newest GitHub release.
+func latestContainerRelease(ctx context.Context) (ghRelease, error) {
+	var release ghRelease
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, releasesURL, nil)
 	if err != nil {
-		return fmt.Errorf("failed to create request: %w", err)
+		return release, fmt.Errorf("failed to create request: %w", err)
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("failed to fetch releases: %w\nInstall manually from %s", err, releasesPageURL)
+		return release, fmt.Errorf("failed to fetch releases: %w\nInstall manually from %s", err, releasesPageURL)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("GitHub API returned %s\nInstall manually from %s", resp.Status, releasesPageURL)
+		return release, fmt.Errorf("GitHub API returned %s\nInstall manually from %s", resp.Status, releasesPageURL)
 	}
-
-	var release ghRelease
 	if err := json.NewDecoder(resp.Body).Decode(&release); err != nil {
-		return fmt.Errorf("failed to parse release JSON: %w", err)
+		return release, fmt.Errorf("failed to parse release JSON: %w", err)
 	}
+	return release, nil
+}
 
+// downloadInstaller fetches and verifies the release's signed installer. The
+// caller removes the returned file.
+func downloadInstaller(ctx context.Context, release ghRelease) (path string, err error) {
 	asset, err := findInstallerAsset(release.Assets)
 	if err != nil {
-		return err
+		return "", err
 	}
 
 	fmt.Printf("Downloading %s...\n", asset.Name)
 	tmpFile, err := os.CreateTemp("", "container-*.pkg")
 	if err != nil {
-		return fmt.Errorf("failed to create temp file: %w", err)
+		return "", fmt.Errorf("failed to create temp file: %w", err)
 	}
-	defer func() { _ = os.Remove(tmpFile.Name()) }()
+	defer func() {
+		_ = tmpFile.Close()
+		if err != nil {
+			_ = os.Remove(tmpFile.Name())
+		}
+	}()
 
 	dlReq, err := http.NewRequestWithContext(ctx, http.MethodGet, asset.DownloadURL, nil)
 	if err != nil {
-		return fmt.Errorf("failed to create download request: %w", err)
+		return "", fmt.Errorf("failed to create download request: %w", err)
 	}
 	dlResp, err := http.DefaultClient.Do(dlReq)
 	if err != nil {
-		return fmt.Errorf("failed to download installer: %w", err)
+		return "", fmt.Errorf("failed to download installer: %w", err)
 	}
 	defer func() { _ = dlResp.Body.Close() }()
 
 	if dlResp.StatusCode != http.StatusOK {
-		return fmt.Errorf("failed to download installer: HTTP %s", dlResp.Status)
+		return "", fmt.Errorf("failed to download installer: HTTP %s", dlResp.Status)
 	}
 
 	hasher := sha256.New()
 	if _, err := io.Copy(io.MultiWriter(tmpFile, hasher), dlResp.Body); err != nil {
-		return fmt.Errorf("failed to write installer: %w", err)
+		return "", fmt.Errorf("failed to write installer: %w", err)
 	}
-	if err := tmpFile.Close(); err != nil {
-		return fmt.Errorf("failed to close installer file: %w", err)
-	}
-
 	if err := verifyAssetDigest(asset, hasher.Sum(nil)); err != nil {
-		return err
+		return "", err
 	}
+	return tmpFile.Name(), nil
+}
 
+func runInstaller(ctx context.Context, pkg string) error {
 	fmt.Println("Installing Apple Container requires administrator privileges.")
-	installCmd := exec.CommandContext(ctx, "sudo", "installer", "-pkg", tmpFile.Name(), "-target", "/")
-	installCmd.Stdin = os.Stdin
-	installCmd.Stdout = os.Stdout
-	installCmd.Stderr = os.Stderr
-	if err := installCmd.Run(); err != nil {
+	if err := runAttached(ctx, "sudo", "installer", "-pkg", pkg, "-target", "/"); err != nil {
 		return fmt.Errorf("installer failed: %w", err)
 	}
-
 	fmt.Println("Apple Container installed successfully.")
 	return nil
+}
+
+func runAttached(ctx context.Context, name string, args ...string) error {
+	c := exec.CommandContext(ctx, name, args...)
+	c.Stdin, c.Stdout, c.Stderr = os.Stdin, os.Stdout, os.Stderr
+	return c.Run()
+}
+
+func cliVersionOutput(ctx context.Context, binary string) string {
+	out, _ := exec.CommandContext(ctx, binary, "--version").Output()
+	return string(out)
 }
 
 func parseMacOSVersion(version string) (int, error) {

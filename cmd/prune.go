@@ -1,11 +1,17 @@
 package cmd
 
 import (
+	"bufio"
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/lunguini/gocker/engine"
+	"github.com/lunguini/gocker/sandbox"
+	"github.com/lunguini/gocker/sharedvm"
+	"github.com/urfave/cli/v3"
 )
 
 // pruneReport accumulates the successes and errors from a prune pass so
@@ -50,10 +56,46 @@ func isInUseError(err error) bool {
 	return false
 }
 
+// gockerOwned returns a predicate for containers gocker manages itself.
+func gockerOwned() (func(name string) bool, error) {
+	sandboxes, err := sandbox.ListStates()
+	if err != nil {
+		return nil, err
+	}
+	names := map[string]bool{}
+	for _, s := range sandboxes {
+		names[s.ContainerID] = true
+	}
+	return func(name string) bool {
+		name = strings.TrimPrefix(name, "/")
+		return names[name] || sharedvm.IsVMName(name)
+	}, nil
+}
+
+// confirmPrune asks before deleting, like Docker: anything but an explicit yes
+// (including a closed stdin) cancels.
+func confirmPrune(cmd *cli.Command, what string) error {
+	if cmd.Bool("force") {
+		return nil
+	}
+	fmt.Fprintf(os.Stderr, "WARNING! This will remove %s.\nAre you sure you want to continue? [y/N] ", what)
+	line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+	switch strings.ToLower(strings.TrimSpace(line)) {
+	case "y", "yes":
+		return nil
+	}
+	return errors.New("prune cancelled (use -f to skip this question)")
+}
+
 // pruneStoppedContainers removes every container in a non-running terminal
 // state (stopped / exited / dead / created).
 func pruneStoppedContainers(ctx context.Context, eng engine.Runtime) pruneReport {
 	var r pruneReport
+	protected, err := gockerOwned()
+	if err != nil {
+		r.errors = append(r.errors, "list sandboxes (no containers removed): "+err.Error())
+		return r
+	}
 	cs, err := eng.ContainerList(ctx, true)
 	if err != nil {
 		r.errors = append(r.errors, "list containers: "+err.Error())
@@ -62,6 +104,12 @@ func pruneStoppedContainers(ctx context.Context, eng engine.Runtime) pruneReport
 	for _, c := range cs {
 		state := strings.ToLower(c.State)
 		if state == "running" || state == "restarting" || state == "paused" {
+			continue
+		}
+		// gocker's own VMs and sandboxes show up as ordinary containers in
+		// full isolation. A stopped one still holds images, volumes or an
+		// agent's work, so prune must not treat it as garbage.
+		if protected(c.Name) {
 			continue
 		}
 		if err := eng.ContainerRemove(ctx, c.ID, false); err != nil {
@@ -167,11 +215,13 @@ func pruneImages(ctx context.Context, eng engine.Runtime, all bool) pruneReport 
 
 	var inUse map[string]struct{}
 	if all {
-		if containers, err := eng.ContainerList(ctx, true); err == nil {
-			inUse = imagesReferencedByContainers(containers)
+		containers, err := eng.ContainerList(ctx, true)
+		if err != nil {
+			// Without this list we cannot tell which images are in use.
+			r.errors = append(r.errors, "list containers (no images removed): "+err.Error())
+			return r
 		}
-		// If the container list call fails, fall back to relying on the
-		// backend's own in-use refusal (best-effort, matches prior behavior).
+		inUse = imagesReferencedByContainers(containers)
 	}
 
 	for _, img := range imgs {
@@ -208,10 +258,16 @@ func imagesReferencedByContainers(containers []engine.ContainerInfo) map[string]
 	used := make(map[string]struct{}, len(containers))
 	for _, c := range containers {
 		if c.Image != "" {
-			used[c.Image] = struct{}{}
+			used[familiarRef(c.Image)] = struct{}{}
 		}
 	}
 	return used
+}
+
+// familiarRef strips Docker Hub's default prefix, so "nginx:1" as listed for an
+// image matches "docker.io/library/nginx:1" as recorded by a container.
+func familiarRef(ref string) string {
+	return strings.TrimPrefix(strings.TrimPrefix(ref, "docker.io/"), "library/")
 }
 
 // imageReferencedBy reports whether img is referenced by any container,
@@ -225,7 +281,7 @@ func imageReferencedBy(inUse map[string]struct{}, img engine.ImageInfo, ref stri
 		if candidate == "" {
 			continue
 		}
-		if _, ok := inUse[candidate]; ok {
+		if _, ok := inUse[familiarRef(candidate)]; ok {
 			return true
 		}
 	}

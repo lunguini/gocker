@@ -49,7 +49,7 @@ func runComposeProxy(ctx context.Context, cmd *cli.Command, eng engine.Runtime) 
 		if project == "" {
 			project = "default"
 		}
-		mgr = sharedvm.NewManagerWithName(eng, cfg.SharedVM, "gocker-compose-"+project)
+		mgr = sharedvm.NewManagerWithName(eng, cfg.SharedVM, sharedvm.ComposeVMPrefix+project)
 	}
 
 	p := compose.NewProxy(eng, mgr)
@@ -59,10 +59,12 @@ func runComposeProxy(ctx context.Context, cmd *cli.Command, eng engine.Runtime) 
 		return err
 	}
 
-	// In full mode, clean up the per-project VM after compose down.
+	// In full mode, free the VM after compose down, but only as far as that
+	// is safe: other projects and named volumes may still live in it.
 	if isolation == "full" && isComposeDown(args) {
-		fmt.Println("Removing compose VM...")
-		_ = mgr.Remove(ctx)
+		if err := mgr.ReleaseIfIdle(ctx); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: %v\n", err)
+		}
 	}
 
 	return nil

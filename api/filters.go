@@ -2,6 +2,9 @@ package api
 
 import (
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/lunguini/gocker/engine"
@@ -23,6 +26,51 @@ type listFilters struct {
 	names    []string
 	ids      []string
 	statuses []string
+	// ancestors, drivers and dangling only apply to some resource kinds; the
+	// handlers say which keys they support via rejectUnsupported.
+	ancestors []string
+	drivers   []string
+	dangling  []string
+	keys      []string // every category the client sent
+}
+
+// rejectUnsupported fails when the client sent a filter the endpoint cannot
+// apply. Ignoring it would return unrelated resources, and lists are routinely
+// piped into a delete: `docker rm $(docker ps -aqf ancestor=x)`.
+func (f *listFilters) rejectUnsupported(supported ...string) error {
+	for _, k := range f.keys {
+		if !slices.Contains(supported, k) {
+			return fmt.Errorf("filter %q is not supported by gocker", k)
+		}
+	}
+	return nil
+}
+
+func (f *listFilters) matchLabels(labels map[string]string) bool {
+	// Labels are ANDed across distinct constraints: Docker requires every
+	// requested label to be present (and equal, when a value is given).
+	for _, cst := range f.labels {
+		v, ok := labels[cst.key]
+		if !ok || (cst.hasV && v != cst.value) {
+			return false
+		}
+	}
+	return true
+}
+
+// matchNamed applies the filters shared by networks and volumes. Docker
+// matches their names by substring.
+func (f *listFilters) matchNamed(name, id, driver string, labels map[string]string) bool {
+	if !f.matchLabels(labels) {
+		return false
+	}
+	if len(f.names) > 0 && !slices.ContainsFunc(f.names, func(n string) bool { return strings.Contains(name, n) }) {
+		return false
+	}
+	if len(f.ids) > 0 && !slices.ContainsFunc(f.ids, func(v string) bool { return strings.HasPrefix(id, v) }) {
+		return false
+	}
+	return len(f.drivers) == 0 || slices.Contains(f.drivers, driver)
 }
 
 type labelConstraint struct {
@@ -32,16 +80,11 @@ type labelConstraint struct {
 }
 
 func (f *listFilters) match(c engine.ContainerInfo) bool {
-	// Labels are ANDed across distinct constraints — Docker requires every
-	// requested label to be present (and equal, when a value is given).
-	for _, cst := range f.labels {
-		v, ok := c.Labels[cst.key]
-		if !ok {
-			return false
-		}
-		if cst.hasV && v != cst.value {
-			return false
-		}
+	if !f.matchLabels(c.Labels) {
+		return false
+	}
+	if len(f.ancestors) > 0 && !slices.ContainsFunc(f.ancestors, func(a string) bool { return sameImageRef(c.Image, a) }) {
+		return false
 	}
 	// Within a single filter key (name, id, status) Docker ORs the values:
 	// the container matches if it satisfies ANY of them. Distinct keys are
@@ -104,6 +147,7 @@ func parseListFilters(raw string) (listFilters, error) {
 		if err != nil {
 			return f, err
 		}
+		f.keys = append(f.keys, key)
 		switch key {
 		case "label":
 			for _, e := range entries {
@@ -115,12 +159,42 @@ func parseListFilters(raw string) (listFilters, error) {
 			f.ids = append(f.ids, entries...)
 		case "status":
 			f.statuses = append(f.statuses, entries...)
+		case "ancestor":
+			f.ancestors = append(f.ancestors, entries...)
+		case "driver":
+			f.drivers = append(f.drivers, entries...)
+		case "dangling":
+			f.dangling = append(f.dangling, entries...)
 		}
-		// Unknown filter categories are silently ignored — the spec allows
-		// unknown filters to pass through and we don't want compose to
-		// fail on a category we haven't implemented yet.
 	}
 	return f, nil
+}
+
+// sameImageRef compares image references regardless of Docker Hub's default
+// prefix and an implied :latest.
+func sameImageRef(a, b string) bool {
+	norm := func(ref string) string {
+		ref = strings.TrimPrefix(strings.TrimPrefix(ref, "docker.io/"), "library/")
+		if !strings.Contains(ref, "@") && strings.LastIndex(ref, ":") <= strings.LastIndex(ref, "/") {
+			ref += ":latest"
+		}
+		return ref
+	}
+	return norm(a) == norm(b)
+}
+
+// listFiltersFor parses the request's filters and answers 400 (returning
+// ok=false) when they are malformed or not supported by the endpoint.
+func listFiltersFor(w http.ResponseWriter, r *http.Request, supported ...string) (f listFilters, ok bool) {
+	f, err := parseListFilters(r.URL.Query().Get("filters"))
+	if err == nil {
+		err = f.rejectUnsupported(supported...)
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid filters: "+err.Error())
+		return f, false
+	}
+	return f, true
 }
 
 func decodeFilterEntries(body json.RawMessage) ([]string, error) {

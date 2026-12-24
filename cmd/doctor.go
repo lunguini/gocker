@@ -5,7 +5,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/lunguini/gocker/config"
@@ -55,7 +58,7 @@ func newDoctorCmd() *cli.Command {
 		Name:  "doctor",
 		Usage: "Diagnose gocker configuration and environment",
 		Action: func(ctx context.Context, cmd *cli.Command) error {
-			checks := gatherDiagnostics()
+			checks := gatherDiagnostics(ctx)
 			out, healthy := renderDiagnostics(checks)
 			fmt.Print(out)
 			if !healthy {
@@ -67,7 +70,42 @@ func newDoctorCmd() *cli.Command {
 	}
 }
 
-func gatherDiagnostics() []diagCheck {
+// recommendedCLIVersion is the oldest Apple container release without known
+// security advisories at the time of writing (2026-12).
+var recommendedCLIVersion = [3]int{1, 8, 0}
+
+var cliVersionRE = regexp.MustCompile(`(\d+)\.(\d+)\.(\d+)`)
+
+// checkCLIVersion warns about Apple container releases with known
+// vulnerabilities. Advisory only: gocker itself still works with them.
+func checkCLIVersion(versionOutput string) diagCheck {
+	got, ok := parseCLIVersion(versionOutput)
+	if !ok {
+		return diagCheck{"Container version", "could not be determined", statusWarn}
+	}
+	if slices.Compare(got[:], recommendedCLIVersion[:]) < 0 {
+		return diagCheck{"Container version", fmt.Sprintf("%s has known security issues; run 'gocker setup --update'", formatCLIVersion(got)), statusWarn}
+	}
+	return diagCheck{"Container version", formatCLIVersion(got), statusOK}
+}
+
+// parseCLIVersion finds the first X.Y.Z in s.
+func parseCLIVersion(s string) (v [3]int, ok bool) {
+	m := cliVersionRE.FindStringSubmatch(s)
+	if m == nil {
+		return v, false
+	}
+	for i := range v {
+		v[i], _ = strconv.Atoi(m[i+1])
+	}
+	return v, true
+}
+
+func formatCLIVersion(v [3]int) string {
+	return fmt.Sprintf("%d.%d.%d", v[0], v[1], v[2])
+}
+
+func gatherDiagnostics(ctx context.Context) []diagCheck {
 	var checks []diagCheck
 
 	// Platform.
@@ -92,6 +130,7 @@ func gatherDiagnostics() []diagCheck {
 		path, source := engine.ResolveBinaryInfo(cfg.RuntimeBinary())
 		if _, err := os.Stat(path); err == nil {
 			checks = append(checks, diagCheck{"Container binary", fmt.Sprintf("%s (via %s)", path, source), statusOK})
+			checks = append(checks, checkCLIVersion(cliVersionOutput(ctx, path)))
 		} else {
 			checks = append(checks, diagCheck{"Container binary", fmt.Sprintf("%s not found (via %s) — run 'gocker setup' or set runtimeBinary in config", path, source), statusFail})
 		}

@@ -8,6 +8,8 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -87,11 +89,11 @@ func (n *NerdctlRuntime) ExecStreamStdin(ctx context.Context, stdin io.Reader, a
 func (n *NerdctlRuntime) ContainerRun(ctx context.Context, args []string, interactive bool) error {
 	cmdArgs := append([]string{"run"}, args...)
 	if interactive {
-		return n.ExecInteractive(ctx, cmdArgs...)
+		return AsExitError(n.ExecInteractive(ctx, cmdArgs...))
 	}
 	stderr, err := execPassthrough(ctx, n.Binary, cmdArgs...)
 	if err != nil {
-		return wrapRunErr("nerdctl run", cmdArgs, nil, stderr, err)
+		return AsExitError(wrapRunErr("nerdctl run", cmdArgs, nil, stderr, err))
 	}
 	return nil
 }
@@ -248,27 +250,33 @@ func (n *NerdctlRuntime) ContainerRemove(ctx context.Context, nameOrID string, f
 	return nil
 }
 
-func (n *NerdctlRuntime) ContainerExec(ctx context.Context, nameOrID string, args []string, interactive bool) error {
-	cmdArgs := append([]string{"exec"}, nameOrID)
-	cmdArgs = append(cmdArgs, args...)
-	if interactive {
-		// -i always; -t only when stdin is a real terminal — nerdctl exec
-		// rejects -t with "provided file is not a console" when stdin is a
-		// pipe (e.g. `gocker exec -i c cat < file`, or any exec proxied
-		// into the shared VM).
-		cmdArgs = []string{"exec", "-i"}
-		if termx.StdinIsTTY() {
-			cmdArgs = append(cmdArgs, "-t")
-		}
-		cmdArgs = append(cmdArgs, nameOrID)
-		cmdArgs = append(cmdArgs, args...)
-		return n.ExecInteractive(ctx, cmdArgs...)
+func (n *NerdctlRuntime) ContainerExec(ctx context.Context, nameOrID string, opts ExecOptions, command []string) error {
+	cmdArgs := execArgs(nameOrID, opts, command)
+	if opts.Attached() {
+		return AsExitError(n.ExecInteractive(ctx, cmdArgs...))
 	}
 	stderr, err := execPassthrough(ctx, n.Binary, cmdArgs...)
 	if err != nil {
-		return wrapNerdctlErr(stderr, err)
+		return NerdctlExecExit(string(stderr), AsExitError(wrapNerdctlErr(stderr, err)))
 	}
 	return nil
+}
+
+// nerdctlExecCode matches the only place nerdctl reports the real status of an
+// exec'd command: it always exits 1 itself.
+var nerdctlExecCode = regexp.MustCompile(`exec failed with exit code (\d+)`)
+
+// NerdctlExecExit restores the command's own exit code from nerdctl's stderr.
+func NerdctlExecExit(stderr string, err error) error {
+	m := nerdctlExecCode.FindStringSubmatch(stderr)
+	if err == nil || m == nil {
+		return err
+	}
+	code, convErr := strconv.Atoi(m[1])
+	if convErr != nil {
+		return err
+	}
+	return &ExitError{Code: code, Err: err}
 }
 
 func (n *NerdctlRuntime) ContainerLogs(ctx context.Context, nameOrID string, opts LogsOptions) error {

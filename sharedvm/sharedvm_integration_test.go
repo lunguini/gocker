@@ -168,7 +168,7 @@ func TestIntegration_GetContainerStatus_RealInspect(t *testing.T) {
 		t.Fatalf("EnsureRunning failed: %v", err)
 	}
 
-	status := m.getContainerStatus(ctx)
+	status := m.Status(ctx)
 	if status != "running" {
 		t.Errorf("expected getContainerStatus to return 'running', got %q", status)
 	}

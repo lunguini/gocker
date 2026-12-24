@@ -142,8 +142,8 @@ func NewApp(version string) *cli.Command {
 		Commands: []*cli.Command{
 			newAICmd(generalRT),
 			newBuildCmd(generalRT),
-			newComposeCmd(appleRT),  // compose proxies to nerdctl inside a VM
-			newDaemonCmd(generalRT), // uses SharedVMRuntime in shared/hybrid mode
+			newComposeCmd(appleRT),           // compose proxies to nerdctl inside a VM
+			newDaemonCmd(generalRT, appleRT), // API uses SharedVMRuntime in shared/hybrid mode
 			newDoctorCmd(),
 			newExecCmd(generalRT),
 			newImageCmd(generalRT),

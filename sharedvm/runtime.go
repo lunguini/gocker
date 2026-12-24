@@ -1,7 +1,9 @@
 package sharedvm
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -151,20 +153,15 @@ func (s *SharedVMRuntime) ContainerRun(ctx context.Context, args []string, inter
 	}
 	outer = append(outer, s.manager.Name(), "nerdctl")
 	outer = append(outer, runArgs...)
-	if interactive {
-		return s.apple.ExecInteractive(ctx, outer...)
-	}
-	stdout, stderr, err := s.apple.Exec(ctx, outer...)
-	if err != nil {
-		return wrapExecErr(stderr, err)
-	}
-	out := strings.TrimSpace(string(stdout))
-	if out != "" {
-		fmt.Println(out)
+	// ExecInteractive connects the caller's stdout/stderr directly, so output
+	// is live and complete even when the container fails. Without -i above,
+	// stdin is not forwarded.
+	if err := s.apple.ExecInteractive(ctx, outer...); err != nil {
+		return engine.AsExitError(err)
 	}
 
 	// If ports were published, tell the user how to reach them.
-	if hasPortFlag(translated) {
+	if !interactive && hasPortFlag(translated[:optionsEnd(translated)]) {
 		if ip := s.manager.VMIP(ctx); ip != "" {
 			fmt.Fprintf(os.Stderr, "Ports are accessible via the shared VM at %s (not localhost)\n", ip)
 		}
@@ -256,29 +253,37 @@ func (s *SharedVMRuntime) ContainerRemove(ctx context.Context, nameOrID string, 
 	return s.proxySimple(ctx, "rm", nameOrID)
 }
 
-func (s *SharedVMRuntime) ContainerExec(ctx context.Context, nameOrID string, args []string, interactive bool) error {
+func (s *SharedVMRuntime) ContainerExec(ctx context.Context, nameOrID string, opts engine.ExecOptions, command []string) error {
 	if err := s.manager.EnsureRunning(ctx); err != nil {
 		return err
 	}
-	gockerArgs := []string{"exec"}
-	if interactive {
-		gockerArgs = append(gockerArgs, "-it")
+	// nerdctl directly, like ContainerRun: the in-VM gocker may be an older
+	// build that puts exec flags in the wrong place.
+	inner := append([]string{s.manager.Name(), "nerdctl", "exec"}, opts.CLIArgs()...)
+	inner = append(inner, nameOrID)
+	inner = append(inner, command...)
+
+	if opts.Attached() {
+		outer := engine.ExecOptions{Interactive: true, TTY: opts.TTY}
+		vmArgs := append(append([]string{"exec"}, outer.CLIArgs()...), inner...)
+		return engine.AsExitError(s.apple.ExecInteractive(ctx, vmArgs...))
 	}
-	gockerArgs = append(gockerArgs, nameOrID)
-	gockerArgs = append(gockerArgs, args...)
-	vmArgs := s.proxyArgs(interactive, gockerArgs...)
-	if interactive {
-		return s.apple.ExecInteractive(ctx, vmArgs...)
-	}
-	stdout, stderr, err := s.apple.Exec(ctx, vmArgs...)
+
+	stdout, stderr, err := s.apple.ExecStreamSplit(ctx, append([]string{"exec"}, inner...)...)
 	if err != nil {
-		return wrapExecErr(stderr, err)
+		return err
 	}
-	out := strings.TrimSpace(string(stdout))
-	if out != "" {
-		fmt.Println(out)
-	}
-	return nil
+	var captured bytes.Buffer
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = io.Copy(io.MultiWriter(os.Stderr, &captured), stderr)
+	}()
+	_, _ = io.Copy(os.Stdout, stdout)
+	<-done
+	// The process is reaped by whichever Close comes last.
+	err = errors.Join(stdout.Close(), stderr.Close())
+	return engine.NerdctlExecExit(captured.String(), engine.AsExitError(err))
 }
 
 func (s *SharedVMRuntime) ContainerLogs(ctx context.Context, nameOrID string, opts engine.LogsOptions) error {
@@ -567,23 +572,30 @@ func (s *SharedVMRuntime) resolveUnmappedMounts(paths []string) ([]string, error
 	return dirs, nil
 }
 
-// translateMountArgs scans args for -v/--volume flags and translates host paths
+// translateMountArgs scans the options for -v/--volume/--mount and translates host paths
 // to VM-internal paths. Returns the translated args and any source paths that
 // could not be translated (not covered by existing mounts).
 func (s *SharedVMRuntime) translateMountArgs(args []string) ([]string, []string) {
 	result := make([]string, len(args))
 	copy(result, args)
 	var unmapped []string
-	for i := 0; i < len(result)-1; i++ {
-		if result[i] == "-v" || result[i] == "--volume" {
+	for i := 0; i < optionsEnd(result)-1; i++ {
+		switch result[i] {
+		case "-v", "--volume":
 			translated, err := TranslateVolumeSpec(result[i+1], s.manager.Mounts())
 			if err != nil {
-				// Extract the source path for mount expansion
-				parts := strings.SplitN(result[i+1], ":", 2)
-				unmapped = append(unmapped, parts[0])
-			} else {
-				result[i+1] = translated
+				source, _, _ := strings.Cut(result[i+1], ":")
+				unmapped = append(unmapped, source)
+				continue
 			}
+			result[i+1] = translated
+		case "--mount":
+			translated, missing := translateMountSpec(result[i+1], s.manager.Mounts())
+			if missing != "" {
+				unmapped = append(unmapped, missing)
+				continue
+			}
+			result[i+1] = translated
 		}
 	}
 	return result, unmapped

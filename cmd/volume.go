@@ -81,6 +81,9 @@ func newVolumeCmd(eng engine.Runtime) *cli.Command {
 					if cmd.Args().Len() > 0 {
 						return cli.Exit("unexpected arguments: "+strings.Join(cmd.Args().Slice(), " "), 2)
 					}
+					if err := confirmPrune(cmd, "ALL volumes not used by a container, including named ones"); err != nil {
+						return err
+					}
 					printPruneReport("volumes", pruneUnusedVolumes(ctx, eng))
 					return nil
 				},
