@@ -17,7 +17,8 @@ const publishLabel = "com.gocker.publish"
 
 // createRewriter adapts container create requests to the VM.
 type createRewriter struct {
-	shares  []string // directories the VM can see
+	shares  []string // directories the running VM can see
+	pending []string // configured ones that need a restart of the VM
 	sockets []string // paths of gocker's own socket on the Mac
 }
 
@@ -89,20 +90,42 @@ func (c createRewriter) source(path string) (string, error) {
 	if slices.Contains(c.sockets, clean) {
 		return engineSocket, nil // "the Docker socket", from a container's view
 	}
-	// Outside these places a path means the VM's own file, e.g. /etc/localtime.
-	if !under(clean, "/Users", "/Volumes", "/private", "/Applications", "/Library", "/System", "/opt/homebrew", "/tmp", "/var/folders") {
+	// Anything else would silently become a folder on the VM's own disk, and
+	// be lost with it.
+	if clean == "/" || under(clean, vmPaths...) {
 		return path, nil
 	}
-	real := clean
-	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
-		real = resolved
-	} else if under(clean, "/tmp", "/var/folders") {
-		real = "/private" + clean
+	real := resolve(clean)
+	switch {
+	case under(real, c.shares...):
+		return path, nil
+	case under(real, c.pending...):
+		return "", fmt.Errorf("%s is not shared with the Docker VM yet. Run 'gocker daemon restart --vm' to apply the changed settings", path)
 	}
-	if !under(real, c.shares...) {
-		return "", fmt.Errorf("%s is not shared with the Docker VM. Add its folder to sharedVM.workspaceDirs in ~/.gocker/config.yaml, then run 'gocker daemon restart --vm'", path)
+	return "", fmt.Errorf("%s is not shared with the Docker VM. Add its folder to sharedVM.workspaceDirs in ~/.gocker/config.yaml, then run 'gocker daemon restart --vm'", path)
+}
+
+// vmPaths are places where a bind mount means the engine's machine, as
+// monitoring tools and the like expect. None is a place to keep data.
+var vmPaths = []string{
+	"/proc", "/sys", "/dev", "/run", "/var/run", "/lib/modules", "/usr/src", "/var/lib/docker", "/var/log",
+	"/etc/localtime", "/etc/timezone", "/etc/hosts", "/etc/hostname", "/etc/resolv.conf", "/etc/machine-id",
+	"/etc/os-release", "/etc/passwd", "/etc/group", "/etc/ssl",
+}
+
+// resolve follows symbolic links on the Mac, also for paths that do not exist
+// yet. /tmp and /var are links to folders in /private.
+func resolve(path string) string {
+	rest := ""
+	for p := path; ; p = filepath.Dir(p) {
+		if real, err := filepath.EvalSymlinks(p); err == nil {
+			return filepath.Join(real, rest)
+		}
+		if p == "/" {
+			return path
+		}
+		rest = filepath.Join(filepath.Base(p), rest)
 	}
-	return path, nil
 }
 
 func under(path string, dirs ...string) bool {

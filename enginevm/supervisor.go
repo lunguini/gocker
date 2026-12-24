@@ -5,6 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os/exec"
+	"runtime"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -63,6 +67,15 @@ func (s *Supervisor) set(phase, detail string) {
 	}
 }
 
+// Kick starts the VM if it is not running or being started, and returns the
+// status. A later "failed" is the outcome of that attempt, not an old one.
+func (s *Supervisor) Kick() Status {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // do not wait
+	_, _ = s.Session(ctx)
+	return s.Status()
+}
+
 // Session returns a working link, starting the VM if needed. Concurrent
 // callers share one attempt, which goes on even if a caller gives up.
 func (s *Supervisor) Session(ctx context.Context) (*mux.Session, error) {
@@ -79,6 +92,7 @@ func (s *Supervisor) Session(ctx context.Context) (*mux.Session, error) {
 	if a == nil {
 		a = &attempt{done: make(chan struct{})}
 		s.attempt = a
+		s.status.Phase, s.status.Detail = PhaseStarting, "Starting Docker Engine"
 		go s.connect(a)
 	}
 	s.mu.Unlock()
@@ -125,29 +139,31 @@ func (s *Supervisor) connect(a *attempt) {
 	close(a.done)
 }
 
-// bringUp starts the VM and waits for the engine. A VM that runs but cannot
-// be reached is hung; it is restarted once.
+// bringUp starts the VM and waits for the engine.
 func (s *Supervisor) bringUp(ctx context.Context) (*mux.Session, error) {
 	progress := func(msg string) { s.set(PhaseStarting, msg) }
 	var sess *mux.Session
 	var err error
-	for range 3 {
+	recovered := false
+	for range 4 {
 		if err := s.vm.Start(ctx, progress); err != nil {
 			return nil, err
 		}
-		// The VM may have been reported as running while it was going down.
-		if sess, err = s.link(ctx, 20*time.Second); !errors.Is(err, errNotRunning) {
-			break
+		sess, err = s.link(ctx)
+		switch {
+		case errors.Is(err, errNotRunning):
+			continue // it was reported as running while it was going down
+		case errors.Is(err, errHung) && !recovered:
+			recovered = true
+			if err := s.vm.Recover(ctx, progress); err != nil {
+				return nil, err
+			}
+			continue
 		}
+		break
 	}
 	if err != nil {
-		s.vm.logf("no link to the running VM: %v", err)
-		if err := s.vm.Recover(ctx, progress); err != nil {
-			return nil, err
-		}
-		if sess, err = s.link(ctx, 40*time.Second); err != nil {
-			return nil, fmt.Errorf("cannot reach the Docker VM: %w", err)
-		}
+		return nil, fmt.Errorf("cannot reach the Docker VM: %w", err)
 	}
 	progress("Waiting for Docker Engine")
 	if err := s.waitEngine(ctx, sess); err != nil {
@@ -158,27 +174,74 @@ func (s *Supervisor) bringUp(ctx context.Context) (*mux.Session, error) {
 	return sess, nil
 }
 
-var errNotRunning = errors.New("the Docker VM is not running")
+var (
+	errNotRunning = errors.New("the Docker VM is not running")
+	errHung       = errors.New("the Docker VM does not respond")
+)
 
-func (s *Supervisor) link(ctx context.Context, limit time.Duration) (*mux.Session, error) {
-	ctx, cancel := context.WithTimeout(ctx, limit)
-	defer cancel()
+// hungAfter is how long a running VM may leave every connection attempt
+// unanswered before it counts as hung and is restarted by force. That cuts
+// the power of all containers, so slowness must not be enough.
+const hungAfter = 90 * time.Second
+
+// link connects to the running VM. errHung means that attempts timed out for
+// a long time; errors on the Mac's side are never taken for a hung VM.
+func (s *Supervisor) link(ctx context.Context) (*mux.Session, error) {
+	limit := hungAfter * time.Duration(loadFactor())
+	began := time.Now()
+	timeouts, failures := 0, 0
 	for {
-		one, cancelOne := context.WithTimeout(ctx, 10*time.Second)
+		one, cancelOne := context.WithTimeout(ctx, limit/2)
 		sess, err := s.vm.dialLink(one, s.vm.serveVM)
+		timedOut := one.Err() != nil && ctx.Err() == nil
 		cancelOne()
 		if err == nil {
 			return sess, nil
 		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if state, _, ierr := s.vm.Inspect(ctx); ierr == nil && state != Running {
 			return nil, errNotRunning
 		}
+		if timedOut {
+			timeouts++
+		} else {
+			failures++
+		}
+		if timeouts >= 2 && time.Since(began) >= limit {
+			return nil, errHung
+		}
+		if failures > 0 && time.Since(began) >= limit/2 {
+			return nil, err
+		}
 		select {
 		case <-ctx.Done():
-			return nil, err
+			return nil, ctx.Err()
 		case <-time.After(300 * time.Millisecond):
 		}
 	}
+}
+
+// loadFactor stretches time limits on a Mac with far more work than CPUs.
+func loadFactor() int {
+	out, err := exec.Command("sysctl", "-n", "vm.loadavg").Output()
+	if err != nil {
+		return 1
+	}
+	return parseLoadFactor(string(out), runtime.NumCPU())
+}
+
+func parseLoadFactor(loadavg string, cpus int) int {
+	f := strings.Fields(strings.Trim(strings.TrimSpace(loadavg), "{}"))
+	if len(f) == 0 {
+		return 1
+	}
+	load, err := strconv.ParseFloat(strings.Replace(f[0], ",", ".", 1), 64)
+	if err != nil {
+		return 1
+	}
+	return min(max(int(load)/(2*cpus), 1), 4)
 }
 
 func (s *Supervisor) waitEngine(ctx context.Context, sess *mux.Session) error {
@@ -187,7 +250,7 @@ func (s *Supervisor) waitEngine(ctx context.Context, sess *mux.Session) error {
 		return err
 	}
 	defer func() { _ = p.s.Close() }()
-	deadline := time.Now().Add(90 * time.Second)
+	deadline := time.Now().Add(90 * time.Second * time.Duration(loadFactor()))
 	for time.Now().Before(deadline) {
 		ready, err := p.check()
 		if err != nil {

@@ -32,6 +32,7 @@ const (
 	KindControl = "control"  // host -> VM: JSON requests, one per line
 	KindHost    = "host"     // VM -> host: connect to a port on the host's loopback
 	KindSSH     = "ssh-auth" // VM -> host: the user's SSH agent
+	KindDocker  = "docker"   // VM -> host: gocker's own Docker socket
 	KindEgress  = "egress"   // VM -> host: filtered outbound proxy (sandboxes)
 )
 

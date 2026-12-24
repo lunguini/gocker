@@ -2,6 +2,8 @@ module github.com/lunguini/gocker
 
 go 1.26.1
 
+toolchain go1.27.5
+
 require (
 	github.com/docker/docker v26.1.5+incompatible
 	github.com/docker/go-connections v0.7.0

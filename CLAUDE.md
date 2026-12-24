@@ -10,9 +10,14 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Docker-compatible CLI and REST API daemon that wraps Apple's `container` CLI on macOS 26+ and nerdctl on Linux. Each container on macOS is a lightweight Linux microVM via `Virtualization.framework`. The killer feature is `gocker sandbox` — AI agent sandboxing with hardware-level isolation.
 
+**Two backends for general commands.** With `sharedVM.engine: docker` (default for new setups in hybrid/shared), everything Docker goes to a real Docker Engine in a VM and gocker only bridges the VM boundary: see "Docker Engine mode" below and `docs/docker-engine.md`. `api/`, `sharedvm/` and `compose/` are the older nerdctl implementation; do not add features there.
+
 ## Commands
 
 ```bash
+make agent            # compile the in-VM helper that is embedded in the binary (part of `make build`)
+make acceptance       # Docker Engine mode + sandbox, real docker CLI, separate test VM (macOS)
+make resilience       # crash and hang recovery of that VM
 make build            # go build with version from git tags
 make build-linux      # cross-compile for Linux/arm64
 make install          # build + sudo cp + codesign to /usr/local/bin/
@@ -78,6 +83,31 @@ CLI (urfave/cli v3)  ←→  Docker REST API (Unix socket ~/.gocker/gocker.sock)
 - **`sandbox/`** — AI agent sandboxing. `Manager` wraps runtime with sandbox lifecycle. State persisted as JSON files in `~/.gocker/sandboxes/<name>.json`. `template.go` has built-in agent templates (claude, codex). `configsync.go` generates mount flags for host agent configs.
 - **`format/`** — output formatting with `text/tabwriter`, JSON output, ID truncation, human-readable durations.
 
+## Docker Engine mode
+
+- `enginevm/` (host): `vm.go` lifecycle of the VM, `supervisor.go` keeps it reachable, `link.go` starts the helper, `daemon.go` proxies the Docker API, `create.go` adapts create requests, `ports.go` publishes ports.
+- `vmagent/` (Linux, in the VM): `init` runs dockerd, `link` serves the host; `hold`/`enter`/`guard` are for sandboxes. Embedded via `make agent`; a plain `go build` works but cannot start a VM.
+- `internal/mux/`: SSH connection layer over the stdio of `container exec -i`. Chosen over yamux for half-close *and* abort.
+- `cmd/dockervm.go`: `Passthrough` hands Docker commands to the docker CLI (host's, or the VM's copy) before urfave/cli sees them. Only `ownCommands` stay in gocker.
+
+Rules learned the hard way:
+- **Never `--publish-socket`** (hangs the VM, apple/container#2575) and no bulk traffic over the VM's network card (~30 busy connections stall it; the helper resets the link).
+- **Data lives on the `gocker-engine-data` volume, never in the VM.** The VM may be deleted and recreated at any time; the volume only by `daemon vm rm` after asking. `enginevm.IsOwned` protects both from prune.
+- **Not knowing the VM's state is an error**, never "missing". A changed spec (label `com.gocker.spec`) recreates the VM only when it is stopped.
+- **`/run` in the VM must be a tmpfs.** Otherwise state from before a crash stops containers from starting.
+- **A VM that stops answering also hangs Apple's stop/kill/delete.** `VM.kill` ends its `container-runtime-linux` process, matched by exact `--uuid`.
+- **Refused starts must remove `--rm` containers**, or `docker run` waits forever.
+- **Clock corrections need a short round trip** and are skipped if the clock changed meanwhile (Apple's runtime also sets it).
+- **DefaultImage and `engineAPI` change together**; the acceptance test checks it.
+
+## Sandboxes
+
+- Always a VM of their own. The main process is `vmagent hold`; the agent runs through `container exec`, so sessions come and go. Older sandboxes (no `command` in their state) still have the agent as main process.
+- `--network-policy deny` means no network card. `gocker sandbox guard NAME`, one process per sandbox on the Mac, decides per host name (`sandbox/guard`). **Assume root in the VM is hostile**: validate every name, escape and limit everything logged, bound streams, never trust helper output.
+- Keys are added by the guard (`guard.Injectors`), for listed endpoints only. Never pass a host key into the VM.
+- Host config is copied through allowlists (`filterSettings`, `filterClaudeState`), never mounted.
+- A recreated or resumed sandbox must never get a laxer policy than it had.
+
 ## Docker Alias
 
 The user has `docker` aliased to `gocker` on this system. When tools or scripts call `docker`, they are actually invoking gocker. This means gocker must accept Docker CLI flags and arguments even if the underlying feature isn't fully implemented — unknown flags should be accepted gracefully (ignored with a warning) rather than causing hard errors.
@@ -103,7 +133,7 @@ The user has `docker` aliased to `gocker` on this system. When tools or scripts 
 - **Flag passthrough architecture.** The Runtime interface accepts raw `[]string` args — backends forward them directly to the underlying CLI binary. Feature gaps are almost always in gocker's CLI layer (`cmd/`), not the backend. Adding a flag to `cmd/run.go` is usually sufficient; nerdctl will handle it on Linux, Apple CLI support varies.
 - **Shared/hybrid mode uses standard container isolation.** In shared/hybrid modes, containers run inside the VM via nerdctl/containerd with standard namespace/cgroup isolation — same as Docker. Only full mode provides hardware VM boundaries per container.
 - **Shared/compose VMs need to be unconfined.** Apple CLI 1.1.0+ limits container processes to Docker's default capabilities, and 1.2+ mounts `/proc/sys` read-only and masks parts of `/proc`. Both break nested containers (overlayfs mounts; CNI enabling `ip_forward`). `sharedvm.Manager.nestingArgs` probes `run --help` and adds `--cap-add ALL`, `--read-only-path NONE` and `--masked-path NONE` where supported; older CLIs reject the flags but do not need them. Any new code that creates a VM intended to run nested containers must include these args.
-- **Compose proxies to nerdctl, not reimplemented.** Rather than maintaining a custom compose orchestrator, gocker proxies all `compose` commands to `nerdctl compose` inside the shared VM. This gives full Docker Compose compatibility (multi-file, build, profiles, etc.) for free. Raw args are passed through via `SkipFlagParsing` — no flag-by-flag reconstruction. Host paths are translated to VM-internal paths (`/host/...`).
+- **Compose proxies to nerdctl, not reimplemented** (nerdctl engine only). Rather than maintaining a custom compose orchestrator, gocker proxies all `compose` commands to `nerdctl compose` inside the shared VM. This gives full Docker Compose compatibility (multi-file, build, profiles, etc.) for free. Raw args are passed through via `SkipFlagParsing` — no flag-by-flag reconstruction. Host paths are translated to VM-internal paths (`/host/...`).
 - **SkipFlagParsing for passthrough commands.** Commands that proxy to another tool (compose, exec) should use `SkipFlagParsing: true` and parse only known flags manually. Otherwise urfave/cli rejects unknown flags (e.g., `bash -c "cmd"` where `-c` is treated as a flag).
 - **Apple `container exec` TTY rules.** Use `-i` (not `-t`) for the outer `container exec` into the VM when the subprocess may not have a TTY. `-t` fails with "Operation not supported by device" when stdin is not a terminal. `-i` alone works for both interactive and non-interactive use. Never combine outer `-t` with inner nerdctl `-T` (no-TTY).
 - **BuildKit runs inside the VM.** BuildKit is Linux-only — no native macOS build. `buildkitd` runs inside the shared VM alongside containerd. The gocker-base image includes BuildKit binaries. Don't use `--oci-worker-no-process-sandbox` (requires rootless mode); plain `buildkitd` works as root.
@@ -146,12 +176,12 @@ The user has `docker` aliased to `gocker` on this system. When tools or scripts 
 - Used by hybrid/shared isolation modes as the persistent shared VM
 
 ### Config Sync Strategy (Claude Sandbox)
-- Host `~/.claude/settings.json` is mounted read-only as `/home/sandbox/.claude/host-settings.json`
+- An allowlisted copy of the host's `~/.claude/settings.json` is placed at `/home/sandbox/.claude/host-settings.json` when the sandbox is created
 - `entrypoint.sh` merges host settings into baked-in sandbox settings using `jq`. Sandbox-required keys always win.
 - Host-specific keys are stripped during merge: `hooks` (reference host paths), `sandbox` (host filesystem rules), `installedPlugins` (host-local npm paths)
 - `enabledPlugins` and `extraKnownMarketplaces` ARE synced — these contain portable references (git URLs), so Claude Code fetches plugins fresh inside the sandbox
 - **Do NOT mount the entire `~/.claude/` directory** — plugin configs contain absolute host paths (e.g., `/Users/adrian/.npm/...`) that break inside the container
-- **`/resume` won't work in sandboxes** — sessions are stored by workspace path (`~/.claude/projects/<path>/`), and the host path (`/Users/.../gocker`) differs from the container path (`/workspace`)
+- `/resume` across host and sandbox needs `sandbox.syncClaudeSession: true` (off by default; the agent could edit transcripts)
 
 ### GitHub Actions
 - `.github/workflows/template-images.yml` rebuilds both images weekly on Monday

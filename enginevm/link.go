@@ -36,6 +36,8 @@ func (v *VM) serveVM(kind string, t mux.Target, accept func() (mux.Stream, error
 		if c, err = net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", t.Addr), 5*time.Second); err != nil {
 			c, err = net.DialTimeout("tcp", net.JoinHostPort("::1", t.Addr), 5*time.Second)
 		}
+	case mux.KindDocker:
+		c, err = net.DialTimeout("unix", v.daemonSocket, 5*time.Second)
 	case mux.KindSSH:
 		sock := os.Getenv("SSH_AUTH_SOCK")
 		if sock == "" {

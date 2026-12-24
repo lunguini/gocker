@@ -184,7 +184,8 @@ func (m *Manager) buildCreateArgsWith(mounts map[string]string, createID string)
 	args = append(args, "-d")
 	args = append(args, "--name", m.name)
 	args = append(args, "--label", createLabel+"="+createID)
-	args = append(args, engine.NestingArgs(context.Background(), m.apple)...)
+	flags, _ := engine.ReadRunFlags(context.Background(), m.apple) // the run itself reports a broken CLI
+	args = append(args, flags.Nesting()...)
 
 	memory := m.config.NormalizedMemory()
 	args = append(args, "-m", memory)

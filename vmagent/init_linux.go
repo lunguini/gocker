@@ -52,14 +52,16 @@ func superviseEngine(args []string, stop <-chan os.Signal) error {
 			return fmt.Errorf("starting dockerd: %w", err)
 		}
 		exited := make(chan error, 1)
-		go func() { exited <- cmd.Wait() }()
+		ended := make(chan struct{})
+		go func() { exited <- cmd.Wait(); close(ended) }()
+		go watchEngine(ended)
 
 		select {
 		case <-stop:
 			log.Print("stopping Docker Engine")
 			_ = cmd.Process.Signal(syscall.SIGTERM)
 			select {
-			case <-exited:
+			case <-exited: //nolint:errcheck // how it ended no longer matters
 			case <-time.After(40 * time.Second): // Apple kills the VM later anyway
 				log.Print("Docker Engine did not stop in time")
 			}
@@ -76,6 +78,28 @@ func superviseEngine(args []string, stop <-chan os.Signal) error {
 			case <-time.After(backoff):
 			}
 			backoff = min(2*backoff, 30*time.Second)
+		}
+	}
+}
+
+// watchEngine ends a dockerd that has stopped answering, so that it is started
+// again. A mere ping without an answer for minutes is a deadlock.
+func watchEngine(ended <-chan struct{}) {
+	const limit = 3 * time.Minute
+	var last time.Time // of the last answer; starting up may take any time
+	for {
+		select {
+		case <-ended:
+			return
+		case <-time.After(10 * time.Second):
+		}
+		switch {
+		case pingEngine(30 * time.Second):
+			last = time.Now()
+		case !last.IsZero() && time.Since(last) > limit:
+			log.Printf("Docker Engine has not answered for %s, restarting it", limit)
+			_ = exec.Command("pkill", "-9", "-x", "dockerd").Run()
+			return
 		}
 	}
 }

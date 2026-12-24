@@ -13,6 +13,7 @@ services:
 
   server:
     image: ghcr.io/immich-app/immich-server:release
+    restart: always # as in Immich's own file; it exits while the database starts
     environment:
       DB_HOSTNAME: db
       DB_PASSWORD: postgres

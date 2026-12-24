@@ -38,13 +38,15 @@ is "VM killed: next command works" "$(intact)" precious
 is "VM killed: port back" "$(web_back 20)" yes
 sleep 7
 
-# A hung VM: its process exists but does nothing.
+# A hung VM: its process exists but does nothing. Slow on purpose, because a
+# busy VM must not be mistaken for a hung one: 2 minutes, up to 7 on a Mac
+# under heavy load.
 # Found by the test VM's own disk, so that no other VM on this Mac is touched.
 root=$(ps -axo command | sed -n "s/.*container-runtime-linux start --root \(.*\) --uuid $VM.*/\1/p" | head -1)
 frozen=$(lsof -t "$root"/*.ext4 2>/dev/null | sort -u | while read -r p; do
   ps -o command= -p "$p" | grep -q Virtualization.VirtualMachine && echo "$p"; done)
 if [ -n "$frozen" ]; then kill -STOP "$frozen"; else is "find the VM process" "" found; fi
-d ps >/dev/null 2>&1 # may fail, but must not hang for good
+sleep 40 # until the daemon notices
 is "VM frozen: next command works" "$(intact)" precious
 is "VM frozen: port back" "$(web_back 20)" yes
 

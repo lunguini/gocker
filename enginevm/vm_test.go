@@ -59,6 +59,61 @@ func testVM(t *testing.T, rt engine.Runtime) *VM {
 	return NewVM(rt, Spec{Dir: t.TempDir(), Shares: []string{"/Users/me"}}, io.Discard)
 }
 
+func testFlags(t *testing.T, rt engine.Runtime) engine.RunFlags {
+	t.Helper()
+	f, err := engine.ReadRunFlags(context.Background(), rt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+// If creating fails because a VM is there after all, it must survive.
+func TestFailedCreateSparesForeignVM(t *testing.T) {
+	first := true
+	rt, calls := fakeApple(func() ([]byte, error) {
+		if first {
+			first = false
+			return []byte("[]"), nil
+		}
+		return []byte(`[{"status":{"state":"running"}}]`), nil
+	})
+	exec := rt.ExecFunc
+	rt.ExecFunc = func(ctx context.Context, args ...string) ([]byte, []byte, error) {
+		if args[0] == "run" && args[1] == "--label" {
+			return nil, []byte("already exists"), errors.New("exit status 1")
+		}
+		return exec(ctx, args...)
+	}
+	if err := testVM(t, rt).Start(context.Background(), func(string) {}); err == nil {
+		t.Error("want an error")
+	}
+	if got := strings.Join(*calls, "; "); strings.Contains(got, "delete") {
+		t.Errorf("ran %s", got)
+	}
+}
+
+func TestStopErrorDoesNotKill(t *testing.T) {
+	rt, _ := fakeApple(func() ([]byte, error) { return []byte(`[{"status":{"state":"running"}}]`), nil })
+	rt.ExecFunc = func(context.Context, ...string) ([]byte, []byte, error) {
+		return nil, []byte("XPC connection error"), errors.New("exit status 1")
+	}
+	var log strings.Builder
+	vm := NewVM(rt, Spec{Dir: t.TempDir()}, &log)
+	if err := vm.Stop(context.Background()); err == nil || strings.Contains(log.String(), "ending its process") {
+		t.Errorf("err %v, log %s", err, log.String())
+	}
+}
+
+func TestParseShares(t *testing.T) {
+	got, err := parseShares([]byte(`[{"configuration":{"mounts":[
+		{"source":"/Users/me/","destination":"/Users/me"},{"source":"/Users/me/.gocker/engine/agent","destination":"/gocker"},
+		{"source":"/x/volume.img","destination":"/var/lib/docker"}]}}]`))
+	if err != nil || !slices.Equal(got, []string{"/Users/me"}) {
+		t.Errorf("got %v, %v", got, err)
+	}
+}
+
 // Not knowing the state must never lead to deleting or creating a VM.
 func TestStartLeavesVMAloneWhenUnsure(t *testing.T) {
 	for name, inspect := range map[string]func() ([]byte, error){
@@ -95,7 +150,7 @@ func TestStartRecreatesOnlyForNewSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 	rt.ContainerInspectFunc = func(context.Context, string) ([]byte, error) {
-		return stopped(specHash(vm.createArgs(context.Background(), hash)))()
+		return stopped(specHash(vm.createArgs(testFlags(t, rt), hash)))()
 	}
 	*calls = nil
 	if err := vm.Start(context.Background(), func(string) {}); err != nil {
@@ -108,7 +163,7 @@ func TestStartRecreatesOnlyForNewSettings(t *testing.T) {
 
 func TestCreateArgs(t *testing.T) {
 	rt, _ := fakeApple(nil)
-	args := strings.Join(testVM(t, rt).createArgs(context.Background(), "h"), " ")
+	args := strings.Join(testVM(t, rt).createArgs(testFlags(t, rt), "h"), " ")
 	for _, want := range []string{"-v gocker-engine-data:/var/lib/docker", "-v /Users/me:/Users/me", "--cap-add ALL", "--ip=127.0.0.1", "@sha256:"} {
 		if !strings.Contains(args, want) {
 			t.Errorf("missing %q in %s", want, args)

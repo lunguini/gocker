@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -25,7 +26,6 @@ const engineSocket = "/var/run/docker.sock"
 const (
 	hostAliasIP   = "192.168.127.254"
 	hostAliasPort = 1 // connections to any port are redirected here
-	sshAuthSocket = "/run/host-services/ssh-auth.sock"
 )
 
 type stdio struct{}
@@ -46,11 +46,33 @@ func runLink() error {
 	if err := listenHostAlias(s); err != nil {
 		log.Printf("host.docker.internal is unavailable: %v", err)
 	}
-	if err := listenSSHAgent(s); err != nil {
+	// Offered at the path Docker Desktop uses. Containers only get the user's
+	// SSH agent by mounting the socket explicitly.
+	if err := listenSocket(s, "/run/host-services/ssh-auth.sock", 0o666, mux.KindSSH); err != nil {
 		log.Printf("SSH agent forwarding is unavailable: %v", err)
+	}
+	// For the docker CLI in the VM, which then behaves like one on the Mac.
+	if err := listenSocket(s, "/run/gocker/docker.sock", 0o600, mux.KindDocker); err != nil {
+		log.Printf("the docker CLI in the VM is unavailable: %v", err)
 	}
 	<-s.Done()
 	return nil
+}
+
+// pingEngine reports whether dockerd answers requests, not only connections.
+func pingEngine(timeout time.Duration) bool {
+	c, err := net.DialTimeout("unix", engineSocket, time.Second)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = c.Close() }()
+	_ = c.SetDeadline(time.Now().Add(timeout))
+	if _, err := io.WriteString(c, "GET /_ping HTTP/1.0\r\nHost: docker\r\n\r\n"); err != nil {
+		return false
+	}
+	buf := make([]byte, 12)
+	_, err = io.ReadFull(c, buf)
+	return err == nil && strings.HasSuffix(string(buf), " 200")
 }
 
 func serveHost(kind string, t mux.Target, accept func() (mux.Stream, error)) error {
@@ -135,12 +157,9 @@ func serveControl(s mux.Stream) {
 				log.Printf("clock is off by %s and could not be set: %v", -req.AdjustClock, err)
 			}
 		}
-		c, err := net.DialTimeout("unix", engineSocket, time.Second)
-		if err == nil {
-			_ = c.Close()
-		}
+		ready := pingEngine(5 * time.Second)
 		measured = time.Now()
-		if out.Encode(mux.ProbeReply{EngineReady: err == nil, Now: measured.UnixNano()}) != nil {
+		if out.Encode(mux.ProbeReply{EngineReady: ready, Now: measured.UnixNano()}) != nil {
 			return
 		}
 	}
@@ -221,18 +240,17 @@ func originalPort(c *net.TCPConn) (port int, err error) {
 	return port, errors.Join(ctlErr, err)
 }
 
-// listenSSHAgent offers the user's SSH agent at the path Docker Desktop uses.
-// Containers only get it by mounting the socket explicitly.
-func listenSSHAgent(s *mux.Session) error {
-	if err := os.MkdirAll("/run/host-services", 0o755); err != nil {
+// listenSocket passes connections to a socket in the VM on to the host.
+func listenSocket(s *mux.Session, path string, mode os.FileMode, kind string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	_ = os.Remove(sshAuthSocket)
-	l, err := net.Listen("unix", sshAuthSocket)
+	_ = os.Remove(path)
+	l, err := net.Listen("unix", path)
 	if err != nil {
 		return err
 	}
-	if err := os.Chmod(sshAuthSocket, 0o666); err != nil { // non-root containers
+	if err := os.Chmod(path, mode); err != nil {
 		return err
 	}
 	go func() {
@@ -242,7 +260,7 @@ func listenSSHAgent(s *mux.Session) error {
 				return
 			}
 			go func() {
-				up, err := s.Open(mux.KindSSH, mux.Target{})
+				up, err := s.Open(kind, mux.Target{})
 				if err != nil {
 					_ = c.Close()
 					return

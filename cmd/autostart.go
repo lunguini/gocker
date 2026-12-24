@@ -36,7 +36,7 @@ func launchAgent(exe, logPath string) []byte {
 <dict>
 	<key>Label</key><string>%s</string>
 	<key>ProgramArguments</key>
-	<array><string>%s</string><string>daemon</string><string>start</string><string>--foreground</string></array>
+	<array><string>%s</string><string>daemon</string><string>start</string><string>--foreground</string><string>--at-login</string></array>
 	<key>EnvironmentVariables</key>
 	<dict><key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string></dict>
 	<key>RunAtLoad</key><true/>

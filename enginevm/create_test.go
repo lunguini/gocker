@@ -54,6 +54,12 @@ func TestBindSources(t *testing.T) {
 		"/etc/localtime":                "/etc/localtime", // the VM's own
 		"/Users/me/.gocker/gocker.sock": engineSocket,
 		"/Users/somebody":               "",
+		"/":                             "/",
+		"/proc":                         "/proc",
+		"/opt/data":                     "", // would live on the VM's disk
+		"/srv/db":                       "",
+		"/var/lib/postgresql":           "",
+		"/etc/myapp":                    "",
 		"/Volumes/USB/x":                "",
 		link:                            "", // leads out of the shared folder
 		shared + "-other":               "",

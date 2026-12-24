@@ -90,6 +90,7 @@ ENGINE_TEST_HOME ?= $(CURDIR)/.enginetest
 
 acceptance: build  ## Docker Engine mode with the real docker CLI
 	@test/engine/with-test-vm.sh "$(ENGINE_TEST_HOME)" test/engine/acceptance.sh
+	@test/engine/with-test-vm.sh "$(ENGINE_TEST_HOME)" test/engine/sandbox.sh
 
 resilience: build  ## Crash and hang recovery of Docker Engine mode
 	@test/engine/with-test-vm.sh "$(ENGINE_TEST_HOME)" test/engine/resilience.sh

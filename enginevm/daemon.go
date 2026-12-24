@@ -17,6 +17,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/lunguini/gocker/internal/mux"
@@ -31,18 +32,18 @@ type Daemon struct {
 	ports   *forwarder
 	proxy   *httputil.ReverseProxy
 	client  *http.Client
-	rewrite createRewriter
+	sockets []string
 	version string
+	shares  atomic.Pointer[[]string] // of the running VM
 
 	syncMu sync.Mutex
 }
 
+// NewDaemon returns a daemon for vm. The first of sockets is the one it is
+// served on; containers that mount any of them get Docker Engine's socket.
 func NewDaemon(vm *VM, version string, sockets []string) *Daemon {
-	d := &Daemon{
-		vm:      vm,
-		version: version,
-		rewrite: createRewriter{shares: vm.Spec.Shares, sockets: sockets},
-	}
+	d := &Daemon{vm: vm, version: version, sockets: sockets}
+	vm.daemonSocket = sockets[0]
 	d.sup = newSupervisor(vm, d.onReady)
 	d.ports = newForwarder(d.openPort, vm.logf)
 	transport := &http.Transport{
@@ -136,6 +137,11 @@ func (d *Daemon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		st.Version = d.version
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(st)
+	case path == startPath && r.Method == http.MethodPost:
+		st := d.sup.Kick()
+		st.Version = d.version
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(st)
 	case path == "/_ping" && d.sup.Status().Phase != PhaseReady:
 		d.ping(w, r)
 	case r.Method == http.MethodPost && path == "/containers/create":
@@ -180,7 +186,12 @@ func (d *Daemon) create(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	if body, err = d.rewrite.rewrite(body); err != nil {
+	if _, err := d.sup.Session(r.Context()); err != nil { // sets shares
+		writeError(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	rewriter := createRewriter{shares: *d.shares.Load(), pending: d.vm.Spec.Shares, sockets: d.sockets}
+	if body, err = rewriter.rewrite(body); err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
@@ -209,10 +220,14 @@ func (d *Daemon) start(w http.ResponseWriter, r *http.Request, id string) {
 			return
 		}
 	}
-	d.forward(&beforeHeader{ResponseWriter: w, fn: func() {
-		d.syncPorts()
+	release = sync.OnceFunc(release)
+	defer func() {
+		// The start failed or the client left. Ports that no running
+		// container uses must not stay taken on the Mac.
 		release()
-	}}, r)
+		d.syncPorts()
+	}()
+	d.forward(&beforeHeader{ResponseWriter: w, fn: d.syncPorts}, r)
 }
 
 func (d *Daemon) defaultIP() string {
@@ -345,6 +360,13 @@ func (d *Daemon) syncPorts() {
 // onReady follows a new link: ports of containers that were started by a
 // restart policy, stopped by themselves, or removed.
 func (d *Daemon) onReady(sess *mux.Session) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	shares, err := d.vm.MountedShares(ctx)
+	if err != nil {
+		d.vm.logf("reading the VM's shared folders: %v", err)
+	}
+	d.shares.Store(&shares)
 	go func() {
 		for sess.Alive() {
 			if err := d.followEvents(sess); err != nil && sess.Alive() {
@@ -427,11 +449,23 @@ func writeError(w http.ResponseWriter, code int, err error) {
 	_ = json.NewEncoder(w).Encode(map[string]string{"message": msg})
 }
 
-const statusPath = "/_gocker/status"
+const (
+	statusPath = "/_gocker/status"
+	startPath  = "/_gocker/start"
+)
 
 // QueryStatus asks a daemon for its status. It fails if none is listening on
 // the socket, or if it is another program.
 func QueryStatus(ctx context.Context, socket string) (Status, error) {
+	return request(ctx, socket, http.MethodGet, statusPath)
+}
+
+// RequestStart makes a daemon start the VM, or try again after a failure.
+func RequestStart(ctx context.Context, socket string) (Status, error) {
+	return request(ctx, socket, http.MethodPost, startPath)
+}
+
+func request(ctx context.Context, socket, method, path string) (Status, error) {
 	var st Status
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -441,7 +475,7 @@ func QueryStatus(ctx context.Context, socket string) (Status, error) {
 			return (&net.Dialer{}).DialContext(ctx, "unix", socket)
 		},
 	}}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://gocker"+statusPath, nil)
+	req, err := http.NewRequestWithContext(ctx, method, "http://gocker"+path, nil)
 	if err != nil {
 		return st, err
 	}

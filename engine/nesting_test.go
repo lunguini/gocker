@@ -16,7 +16,11 @@ func TestNestingArgs_FollowCLISupport(t *testing.T) {
 		rt := &MockRuntime{ExecFunc: func(context.Context, ...string) ([]byte, []byte, error) {
 			return []byte(help), nil, nil
 		}}
-		if got := strings.Join(NestingArgs(context.Background(), rt), " "); got != want {
+		flags, err := ReadRunFlags(context.Background(), rt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(flags.Nesting(), " "); got != want {
 			t.Errorf("help %q: got %q, want %q", help, got, want)
 		}
 	}

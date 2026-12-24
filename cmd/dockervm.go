@@ -73,18 +73,17 @@ func ensureDocker(ctx context.Context, version string) error {
 			return err
 		}
 	}
-	started, shown := time.Now(), ""
-	for {
-		st, err := enginevm.QueryStatus(ctx, socketPath())
+	st, err = enginevm.RequestStart(ctx, socketPath())
+	for began, shown := time.Now(), ""; ; {
 		switch {
 		case err != nil:
 			return fmt.Errorf("the gocker daemon stopped unexpectedly, see %s: %w", daemonLogPath(), err)
-		case st.Phase == enginevm.PhaseReady, st.Phase == enginevm.PhaseIdle:
-			return nil // when idle, the request itself starts the VM
+		case st.Phase == enginevm.PhaseReady:
+			return nil
 		case st.Phase == enginevm.PhaseFailed:
 			return errors.New(st.Detail)
 		}
-		if st.Detail != shown && time.Since(started) > 700*time.Millisecond {
+		if st.Detail != shown && time.Since(began) > 700*time.Millisecond {
 			shown = st.Detail
 			fmt.Fprintln(os.Stderr, st.Detail+"...")
 		}
@@ -92,6 +91,9 @@ func ensureDocker(ctx context.Context, version string) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-time.After(100 * time.Millisecond):
+		}
+		if st, err = enginevm.QueryStatus(ctx, socketPath()); err == nil && st.Phase == enginevm.PhaseIdle {
+			st, err = enginevm.RequestStart(ctx, socketPath()) // it went down again
 		}
 	}
 }
@@ -197,14 +199,26 @@ func runDockerCLI(ctx context.Context, cfg *config.Config, args []string) error 
 	if slices.ContainsFunc(spec.Shares, func(d string) bool { return cwd == d || strings.HasPrefix(cwd, d+"/") }) {
 		argv = append(argv, "-w", cwd)
 	}
+	// By name only: values, which may be secret, stay out of the arguments.
 	for _, e := range os.Environ() {
-		if strings.HasPrefix(e, "COMPOSE_") || strings.HasPrefix(e, "BUILDKIT_") || strings.HasPrefix(e, "TERM=") {
-			argv = append(argv, "-e", e)
+		if name, _, _ := strings.Cut(e, "="); forwardedToVM(name) {
+			argv = append(argv, "-e", name)
 		}
 	}
-	// Logins made with this CLI are kept with the data.
-	argv = append(argv, "-e", "DOCKER_CONFIG=/var/lib/docker/gocker-cli", spec.Name(), "docker")
+	argv = append(argv,
+		"-e", "DOCKER_HOST=unix:///run/gocker/docker.sock", // gocker's own, for ports and the like
+		"-e", "DOCKER_CONFIG=/var/lib/docker/gocker-cli", // logins are kept with the data
+		spec.Name(), "docker")
 	return syscall.Exec(rt.BinaryPath(), append(argv, args...), os.Environ())
+}
+
+// forwardedToVM reports whether a variable makes sense for the docker CLI in
+// the VM. Compose files may refer to any the user has set.
+func forwardedToVM(name string) bool {
+	if name == "" || strings.HasPrefix(name, "DOCKER_") || strings.HasPrefix(name, "SSH_") || strings.HasPrefix(name, "XPC_") || strings.HasPrefix(name, "__") {
+		return false
+	}
+	return !slices.Contains([]string{"PATH", "HOME", "PWD", "OLDPWD", "SHELL", "TMPDIR", "USER", "LOGNAME", "SHLVL", "_"}, name)
 }
 
 // hostDockerCLI finds a docker CLI that is not gocker under another name.

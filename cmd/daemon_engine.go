@@ -31,11 +31,16 @@ func newEngineDaemonCmd(cfg *config.Config, rt engine.Runtime) *cli.Command {
 				Usage: "Start the daemon and the VM",
 				Flags: []cli.Flag{
 					&cli.BoolFlag{Name: "foreground", Usage: "Run in foreground"},
+					&cli.BoolFlag{Name: "at-login", Hidden: true}, // set by autostart
 					&cli.StringFlag{Name: "socket", Aliases: []string{"s"}, Usage: "Socket path (default: ~/.gocker/gocker.sock)"},
 				},
 				Action: func(ctx context.Context, cmd *cli.Command) error {
 					if cmd.Bool("foreground") {
-						return runEngineDaemon(ctx, vm, cmd.Root().Version, cmd.String("socket"))
+						err := runEngineDaemon(ctx, vm, cmd.Root().Version, cmd.String("socket"))
+						if errors.Is(err, errDaemonRunning) && cmd.Bool("at-login") {
+							return nil // launchd would try again and again
+						}
+						return err
 					}
 					if s := cmd.String("socket"); s != "" && s != socketPath() {
 						return errors.New("--socket needs --foreground")
@@ -172,6 +177,8 @@ func runEngineDaemon(ctx context.Context, vm *enginevm.VM, version, socket strin
 	return enginevm.NewDaemon(vm, version, sockets).Serve(ctx, l)
 }
 
+var errDaemonRunning = errors.New("the gocker daemon is already running")
+
 func tryLock(path string) (unlock func(), err error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
@@ -179,7 +186,7 @@ func tryLock(path string) (unlock func(), err error) {
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		_ = f.Close()
-		return nil, errors.New("the gocker daemon is already running")
+		return nil, errDaemonRunning
 	}
 	return func() { _ = f.Close() }, nil
 }

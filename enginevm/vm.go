@@ -77,6 +77,8 @@ type VM struct {
 	Spec Spec
 	rt   engine.Runtime
 	log  io.Writer
+
+	daemonSocket string // on the Mac; for the docker CLI in the VM
 }
 
 func NewVM(rt engine.Runtime, spec Spec, log io.Writer) *VM {
@@ -153,7 +155,11 @@ func (v *VM) start(ctx context.Context, progress func(string)) error {
 	if err != nil {
 		return err
 	}
-	args := v.createArgs(ctx, hash)
+	flags, err := engine.ReadRunFlags(ctx, v.rt)
+	if err != nil {
+		return err
+	}
+	args := v.createArgs(flags, hash)
 	want := specHash(args)
 
 	state, have, err := v.settled(ctx)
@@ -188,12 +194,46 @@ func (v *VM) start(ctx context.Context, progress func(string)) error {
 		}
 	}
 	progress("Creating the Docker VM")
-	args = append([]string{"run", "--label", specLabel + "=" + want}, args...)
+	id := strconv.FormatInt(time.Now().UnixNano(), 36)
+	args = append([]string{"run", "--label", specLabel + "=" + want, "--label", "com.gocker.create-id=" + id}, args...)
 	if _, stderr, err := v.rt.Exec(ctx, args...); err != nil {
-		_ = v.remove(ctx)
+		// Only what this attempt made. If the name was taken after all, that
+		// is a VM in use.
+		if data, ierr := v.rt.ContainerInspect(ctx, v.Spec.Name()); ierr == nil && strings.Contains(string(data), id) {
+			_ = v.remove(ctx)
+		}
 		return fmt.Errorf("creating the Docker VM: %s", errText(stderr, err))
 	}
 	return nil
+}
+
+// MountedShares returns the Mac directories that the existing VM has mounted.
+// They can differ from Spec.Shares until the VM is restarted.
+func (v *VM) MountedShares(ctx context.Context) ([]string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	data, err := v.rt.ContainerInspect(ctx, v.Spec.Name())
+	if err != nil {
+		return nil, err
+	}
+	return parseShares(data)
+}
+
+func parseShares(inspect []byte) (shares []string, err error) {
+	var objs []struct {
+		Configuration struct {
+			Mounts []struct{ Source, Destination string }
+		}
+	}
+	if err := json.Unmarshal(inspect, &objs); err != nil || len(objs) == 0 {
+		return nil, fmt.Errorf("unexpected inspect data (%v)", err)
+	}
+	for _, m := range objs[0].Configuration.Mounts {
+		if src := filepath.Clean(m.Source); src == filepath.Clean(m.Destination) {
+			shares = append(shares, src)
+		}
+	}
+	return shares, nil
 }
 
 // install puts the helper and the user's engine settings where the VM finds
@@ -231,17 +271,17 @@ func (v *VM) contentHash(ctx context.Context) (string, error) {
 }
 
 // createArgs returns everything after `container run --label <spec>`.
-func (v *VM) createArgs(ctx context.Context, agentHash string) []string {
+func (v *VM) createArgs(flags engine.RunFlags, agentHash string) []string {
 	s := v.Spec
 	args := []string{"-d", "--name", s.Name(), "--label", "com.gocker.agent=" + agentHash}
-	args = append(args, engine.NestingArgs(ctx, v.rt)...)
+	args = append(args, flags.Nesting()...)
 	if s.CPUs > 0 {
 		args = append(args, "-c", strconv.Itoa(s.CPUs))
 	}
 	if s.Memory != "" {
 		args = append(args, "-m", s.Memory)
 	}
-	if engine.SupportsRunFlag(ctx, v.rt, "--rosetta") {
+	if flags.Has("--rosetta") {
 		args = append(args, "--rosetta") // runs amd64 images
 	}
 	args = append(args,
@@ -333,8 +373,12 @@ func (v *VM) Outdated(ctx context.Context) bool {
 	if err != nil {
 		return false
 	}
+	flags, err := engine.ReadRunFlags(ctx, v.rt)
+	if err != nil {
+		return false
+	}
 	state, have, err := v.Inspect(ctx)
-	return err == nil && state == Running && have != specHash(v.createArgs(ctx, hash))
+	return err == nil && state == Running && have != specHash(v.createArgs(flags, hash))
 }
 
 // Stop shuts the VM down cleanly, or by force if it does not react.
@@ -352,14 +396,27 @@ func (v *VM) Stop(ctx context.Context) error {
 }
 
 func (v *VM) stop(ctx context.Context) error {
-	limited, cancel := context.WithTimeout(ctx, (stopSeconds+15)*time.Second)
-	defer cancel()
-	_, stderr, err := v.rt.Exec(limited, "stop", "-t", strconv.Itoa(stopSeconds), v.Spec.Name())
-	if err == nil {
-		return nil
+	for try := 1; ; try++ {
+		limited, cancel := context.WithTimeout(ctx, (stopSeconds+15)*time.Second)
+		_, stderr, err := v.rt.Exec(limited, "stop", "-t", strconv.Itoa(stopSeconds), v.Spec.Name())
+		hung := limited.Err() != nil && ctx.Err() == nil
+		cancel()
+		if err == nil {
+			return nil
+		}
+		if state, _, ierr := v.Inspect(ctx); ierr == nil && (state == Stopped || state == Missing) {
+			return nil
+		}
+		if hung {
+			v.logf("the VM does not react to stop, ending its process")
+			return v.kill(ctx)
+		}
+		// An error is no reason to pull the plug on running databases.
+		if try == 3 {
+			return fmt.Errorf("stopping the Docker VM: %s", errText(stderr, err))
+		}
+		time.Sleep(time.Second)
 	}
-	v.logf("stopping the VM failed, ending its process: %s", errText(stderr, err))
-	return v.kill(ctx)
 }
 
 // kill ends the process that runs the VM. A hung VM also hangs Apple's stop,
