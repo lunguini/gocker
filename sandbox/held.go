@@ -99,7 +99,10 @@ func (m *Manager) create(ctx context.Context, opts RunOptions, tmpl *AgentTempla
 	for name := range keys {
 		state.Injected = append(state.Injected, name)
 	}
-	if !opts.Detach {
+	// A detached command runs as the main process. An agent would find no
+	// terminal there and give up, so it waits for somebody to connect.
+	asMain := opts.Detach && opts.EntryOverride != ""
+	if !asMain {
 		state.Command = command
 	}
 
@@ -109,7 +112,7 @@ func (m *Manager) create(ctx context.Context, opts RunOptions, tmpl *AgentTempla
 	}
 	defer cleanup()
 	args = append(args, "--entrypoint", helper, image)
-	if opts.Detach {
+	if asMain {
 		args = append(append(args, "enter"), waitFlag(state)...)
 		args = append(append(args, "--"), command...)
 	} else {
@@ -129,14 +132,28 @@ func (m *Manager) create(ctx context.Context, opts RunOptions, tmpl *AgentTempla
 	if err := UpdateState(opts.Name, func(s *SandboxState) { s.Status = "running" }); err != nil {
 		return err
 	}
-	if opts.Detach {
+	switch {
+	case asMain:
 		if err := m.startGuard(state); err != nil {
 			return err
 		}
 		fmt.Printf("Sandbox %q created\n", opts.Name)
 		return nil
+	case opts.Detach:
+		return m.background(ctx, state)
 	}
 	return m.session(ctx, state)
+}
+
+// background leaves a sandbox running with nobody connected to it.
+func (m *Manager) background(ctx context.Context, state *SandboxState) error {
+	err := m.inSession(ctx, state, func() error {
+		return UpdateState(state.Name, func(s *SandboxState) { s.Background = true })
+	})
+	if err == nil {
+		fmt.Printf("Sandbox %q is running. Start its agent with the same command without --detach.\n", state.Name)
+	}
+	return err
 }
 
 func waitFlag(s *SandboxState) []string {
@@ -258,38 +275,60 @@ func parseImageCommand(inspect []byte) (entry, cmd []string, err error) {
 	return nil, nil, errors.New("the image has no linux/arm64 variant")
 }
 
-// session runs the agent, starting the sandbox if necessary, and stops the
-// sandbox when the last session ends, which frees its memory.
+// session runs the agent.
 func (m *Manager) session(ctx context.Context, state *SandboxState) error {
+	return m.inSession(ctx, state, func() error {
+		for _, name := range missingKeys(state) {
+			fmt.Fprintf(os.Stderr, "Warning: %s is not set, so the agent cannot use the %s API. It was set when the sandbox was created.\n", keyEnv(name), name)
+		}
+		command := append([]string{helper, "enter"}, waitFlag(state)...)
+		command = append(append(command, "--"), state.Command...)
+		defer fmt.Fprintf(os.Stderr, "Sandbox %q was kept. Run the same command to continue, or 'gocker sandbox rm %s' to delete it.\n", state.Name, state.Name)
+		return m.eng.ContainerExec(ctx, state.ContainerID, engine.ExecOptions{Interactive: true, TTY: termx.StdinIsTTY()}, command)
+	})
+}
+
+// inSession calls run with the sandbox up. It starts the sandbox if necessary
+// and stops it when the last session ends, which frees its memory.
+func (m *Manager) inSession(ctx context.Context, state *SandboxState, run func() error) error {
 	end, err := beginSession(state.Name)
 	if err != nil {
 		return err
 	}
-	// Checked again now that nobody can stop it any more.
-	switch status, err := m.resolveStatus(ctx, state.ContainerID); {
+	// Nobody can stop it from here on.
+	err = m.ensureRunning(ctx, state)
+	if err == nil {
+		err = run()
+	}
+	stopErr := end(func() error {
+		now, err := LoadState(state.Name)
+		if err != nil || len(now.Command) == 0 || now.Background {
+			return nil // removed meanwhile, or not ours to stop
+		}
+		return m.Stop(context.WithoutCancel(ctx), state.Name)
+	})
+	if stopErr != nil && !errors.Is(stopErr, engine.ErrNotFound) {
+		fmt.Fprintf(os.Stderr, "Warning: stopping the sandbox: %v\n", stopErr)
+	}
+	return err
+}
+
+func (m *Manager) ensureRunning(ctx context.Context, state *SandboxState) error {
+	status, err := m.resolveStatus(ctx, state.ContainerID)
+	switch {
 	case err != nil:
 		return err
+	case status == "":
+		return fmt.Errorf("the VM of sandbox %q is gone; 'gocker sandbox run' creates it again", state.Name)
+	case status != "running" && len(state.Command) == 0:
+		return fmt.Errorf("sandbox %q is not running", state.Name) // starting it would run its command again
 	case status != "running":
 		if err := m.eng.ContainerStart(ctx, state.ContainerID); err != nil {
 			return fmt.Errorf("starting the sandbox: %w", err)
 		}
 		_ = UpdateState(state.Name, func(s *SandboxState) { s.Status = "running" })
 	}
-	if err := m.startGuard(state); err != nil {
-		return err
-	}
-	for _, name := range missingKeys(state) {
-		fmt.Fprintf(os.Stderr, "Warning: %s is not set, so the agent cannot use the %s API. It was set when the sandbox was created.\n", keyEnv(name), name)
-	}
-	command := append([]string{helper, "enter"}, waitFlag(state)...)
-	command = append(append(command, "--"), state.Command...)
-	runErr := m.eng.ContainerExec(ctx, state.ContainerID, engine.ExecOptions{Interactive: true, TTY: termx.StdinIsTTY()}, command)
-	err = end(func() error { return m.Stop(context.WithoutCancel(ctx), state.Name) })
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Warning: stopping the sandbox: %v\n", err)
-	}
-	fmt.Fprintf(os.Stderr, "Sandbox %q was kept. Run the same command to continue, or 'gocker sandbox rm %s' to delete it.\n", state.Name, state.Name)
-	return runErr
+	return m.startGuard(state)
 }
 
 func keyEnv(injector string) string {

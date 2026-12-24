@@ -90,17 +90,21 @@ func (m *Manager) Run(ctx context.Context, opts RunOptions) error {
 		if existing, err = LoadState(opts.Name); err != nil { // with new hosts
 			return err
 		}
+		if len(existing.Command) > 0 && (status == "running" || status == "stopped") {
+			if opts.Detach {
+				return m.background(ctx, existing)
+			}
+			return m.session(ctx, existing)
+		}
 		switch status {
 		case "running":
-			if len(existing.Command) > 0 {
-				return m.session(ctx, existing)
+			if opts.Detach {
+				fmt.Printf("Sandbox %q is already running\n", opts.Name)
+				return nil
 			}
 			fmt.Printf("Sandbox %q is already running, reattaching...\n", opts.Name)
 			return m.Attach(ctx, opts.Name)
 		case "stopped", "exited", "created": // Apple says stopped, nerdctl the others
-			if len(existing.Command) > 0 {
-				return m.session(ctx, existing)
-			}
 			fmt.Printf("Sandbox %q exists but is stopped, starting...\n", opts.Name)
 			if err := m.eng.ContainerStart(ctx, existing.ContainerID); err != nil {
 				return fmt.Errorf("starting sandbox container: %w", err)
@@ -384,7 +388,7 @@ func (m *Manager) Stop(ctx context.Context, name string) error {
 	if err := m.eng.ContainerStop(ctx, state.ContainerID); err != nil {
 		return err
 	}
-	return UpdateState(name, func(s *SandboxState) { s.Status = "stopped" })
+	return UpdateState(name, func(s *SandboxState) { s.Status, s.Background = "stopped", false })
 }
 
 func (m *Manager) Remove(ctx context.Context, name string) error {
@@ -406,7 +410,18 @@ func (m *Manager) Remove(ctx context.Context, name string) error {
 	return DeleteState(name)
 }
 
+// Attach opens a shell in a sandbox.
 func (m *Manager) Attach(ctx context.Context, name string) error {
+	// Apple's container CLI has no "attach" command.
+	// Use "exec" with an interactive shell instead. Launch via /bin/sh
+	// (present in virtually every image) and upgrade to bash when
+	// available, so bash-less images don't fail with a cryptic exec error.
+	shell := []string{"/bin/sh", "-c", "command -v bash >/dev/null 2>&1 && exec bash || exec sh"}
+	return m.Exec(ctx, name, engine.ExecOptions{Interactive: true, TTY: termx.StdinIsTTY()}, shell)
+}
+
+// Exec runs a command in a sandbox, which it starts if necessary.
+func (m *Manager) Exec(ctx context.Context, name string, opts engine.ExecOptions, command []string) error {
 	if err := ValidateName(name); err != nil {
 		return err
 	}
@@ -414,15 +429,9 @@ func (m *Manager) Attach(ctx context.Context, name string) error {
 	if err != nil {
 		return fmt.Errorf("sandbox %q not found", name)
 	}
-	if err := m.startGuard(state); err != nil {
-		return err
-	}
-	// Apple's container CLI has no "attach" command.
-	// Use "exec" with an interactive shell instead. Launch via /bin/sh
-	// (present in virtually every image) and upgrade to bash when
-	// available, so bash-less images don't fail with a cryptic exec error.
-	shell := []string{"/bin/sh", "-c", "command -v bash >/dev/null 2>&1 && exec bash || exec sh"}
-	return m.eng.ContainerExec(ctx, state.ContainerID, engine.ExecOptions{Interactive: true, TTY: termx.StdinIsTTY()}, shell)
+	return m.inSession(ctx, state, func() error {
+		return m.eng.ContainerExec(ctx, state.ContainerID, opts, command)
+	})
 }
 
 func (m *Manager) Logs(ctx context.Context, name string, follow bool) error {

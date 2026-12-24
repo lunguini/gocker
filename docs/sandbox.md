@@ -10,10 +10,13 @@ gocker sandbox run claude . --network-policy deny \
 gocker sandbox allow claude-app example.com                   # allow more while it runs
 gocker sandbox network claude-app                             # what it connected to, and what was denied
 gocker sandbox attach claude-app                              # a shell next to the agent
+gocker sandbox exec claude-app git status                     # one command
 gocker sandbox rm claude-app
 ```
 
-The VM stops when the last session ends and keeps its state until `rm`.
+The VM stops when the last session ends and keeps its state until `rm`. With `--detach` it stays up until
+`gocker sandbox stop`. To run a task unattended, give the command: `--detach --entrypoint "bash task.sh"`, then read
+`gocker sandbox logs`.
 
 ## Network policy
 

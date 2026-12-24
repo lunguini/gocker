@@ -36,5 +36,14 @@ not "the key is not in the sandbox" "must-stay-outside"
 OUT=$("$GOCKER" sandbox network "$NAME")
 has "denied host is logged" "DENY  www.google.com"
 "$GOCKER" sandbox rm "$NAME" >/dev/null
+
+"$GOCKER" sandbox run -d --name "$NAME" --network-policy deny claude . >/dev/null 2>&1; sleep 3
+OUT=$("$GOCKER" sandbox exec "$NAME" sh -c 'echo kept >~/f; echo up' 2>&1); has "a detached sandbox stays up" "^up$"
+"$GOCKER" sandbox stop "$NAME" >/dev/null
+OUT=$("$GOCKER" sandbox exec "$NAME" sh -c 'cat ~/f; ls /sys/class/net' 2>&1)
+has "files outlive a stop" "^kept$"; not "no network card after a restart either" "eth"
+OUT=$("$GOCKER" sandbox run -d --name "$NAME" --network-policy allow claude . 2>&1); has "a laxer policy is refused" "was created with"
+"$GOCKER" sandbox rm -f "$NAME" >/dev/null
+OUT=$("$GOCKER" sandbox ls); not "removed" "$NAME"
 [ $FAILED = 0 ] || printf '%s\n' "--- output:" "$RUN"
 exit $FAILED

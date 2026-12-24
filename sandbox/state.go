@@ -26,10 +26,13 @@ type SandboxState struct {
 	AllowedHosts  []string  `json:"allowed_hosts,omitempty"`
 	ContainerIP   string    `json:"container_ip,omitempty"`
 
-	// Command starts the agent. The VM stays up between runs of it. Empty for
-	// detached sandboxes and those made by older versions, where the agent is
-	// the VM's main process.
+	// Command starts the agent. The VM stays up between runs of it. Empty if
+	// the agent is the VM's main process: for a detached --entrypoint, and in
+	// sandboxes made by older versions.
 	Command []string `json:"command,omitempty"`
+	// Background keeps the VM up when the last session ends, until it is
+	// stopped.
+	Background bool `json:"background,omitempty"`
 	// Guarded sandboxes need a guard process while they run.
 	Guarded bool `json:"guarded,omitempty"`
 	// Injected names the APIs whose key the guard adds.

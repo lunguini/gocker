@@ -92,6 +92,47 @@ func TestHeld_AgentRunsInSessionsAndVMStopsAfterwards(t *testing.T) {
 }
 
 // Two terminals in one sandbox: closing one must not end the other.
+func TestHeld_BackgroundStaysUpUntilStopped(t *testing.T) {
+	skipWithoutHelper(t)
+	opts, rt := heldOpts(t), newHeldRuntime()
+	m := &Manager{eng: rt, held: true}
+	opts.Detach = true
+	if err := m.Run(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+	if rt.run[len(rt.run)-1] != "hold" || len(rt.execs) > 0 {
+		t.Errorf("the agent was started without a terminal: %v, %v", rt.run, rt.execs)
+	}
+	_ = m.Exec(context.Background(), "s", engine.ExecOptions{}, []string{"id"})
+	opts.Detach = false
+	_ = m.Run(context.Background(), opts)
+	if len(rt.execs) != 2 || rt.stops != 0 {
+		t.Errorf("executed %v, stopped %d times", rt.execs, rt.stops)
+	}
+	if err := m.Stop(context.Background(), "s"); err != nil {
+		t.Fatal(err)
+	}
+	// Used again without --detach, it stops with the session.
+	if _ = m.Run(context.Background(), opts); rt.stops != 2 {
+		t.Errorf("stopped %d times", rt.stops)
+	}
+}
+
+func TestHeld_ExecStartsAndStopsVM(t *testing.T) {
+	opts, rt := heldOpts(t), newHeldRuntime()
+	rt.status = "stopped"
+	m := &Manager{eng: rt, held: true}
+	_ = SaveState(&SandboxState{Name: "s", ContainerID: "s", Workspace: opts.Workspace, Command: []string{"agent"}})
+	if err := m.Exec(context.Background(), "s", engine.ExecOptions{}, []string{"id"}); err == nil || len(rt.execs) != 1 || rt.stops != 1 {
+		t.Errorf("got %v, executed %v, stopped %d times", err, rt.execs, rt.stops)
+	}
+	// Starting this one would run its command a second time.
+	_ = SaveState(&SandboxState{Name: "s", ContainerID: "s", Workspace: opts.Workspace})
+	if err := m.Exec(context.Background(), "s", engine.ExecOptions{}, []string{"id"}); err == nil || len(rt.execs) != 1 || rt.status != "stopped" {
+		t.Errorf("got %v, executed %v", err, rt.execs)
+	}
+}
+
 func TestHeld_SecondSessionKeepsVM(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	first, err := beginSession("s")

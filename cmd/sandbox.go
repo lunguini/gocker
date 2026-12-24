@@ -33,7 +33,7 @@ func newSandboxCmd(eng engine.Runtime) *cli.Command {
 					&cli.StringSliceFlag{Name: "env", Aliases: []string{"e"}, Usage: "Additional environment variables"},
 					&cli.StringFlag{Name: "image", Usage: "Override template image"},
 					&cli.StringFlag{Name: "entrypoint", Usage: "Override entry command"},
-					&cli.BoolFlag{Name: "detach", Aliases: []string{"d"}, Usage: "Run in background"},
+					&cli.BoolFlag{Name: "detach", Aliases: []string{"d"}, Usage: "Leave the sandbox running in the background; with --entrypoint, run that command there"},
 					&cli.BoolFlag{Name: "sync-config", Value: true, Usage: "Copy the agent's settings into the sandbox, without secrets"},
 					&cli.BoolFlag{Name: "sync-state", Value: true, Usage: "Copy preferences from ~/.claude.json into the sandbox"},
 					&cli.StringFlag{Name: "memory", Aliases: []string{"m"}, Value: "4G", Usage: "Memory of the sandbox"},
@@ -165,6 +165,9 @@ func newSandboxCmd(eng engine.Runtime) *cli.Command {
 				Aliases:   []string{"remove"},
 				Usage:     "Remove a sandbox",
 				ArgsUsage: "NAME",
+				Flags: []cli.Flag{
+					&cli.BoolFlag{Name: "force", Aliases: []string{"f"}, Hidden: true}, // habit from docker rm
+				},
 				Action: func(ctx context.Context, cmd *cli.Command) error {
 					name := cmd.Args().First()
 					if name == "" {
@@ -187,6 +190,22 @@ func newSandboxCmd(eng engine.Runtime) *cli.Command {
 						return cli.Exit("requires sandbox name", 1)
 					}
 					return mgr.Attach(ctx, name)
+				},
+			},
+			{
+				Name:            "exec",
+				Usage:           "Run a command in a sandbox",
+				ArgsUsage:       "[-it] [-u USER] [-w DIR] [-e NAME=VALUE] NAME COMMAND [ARG...]",
+				SkipFlagParsing: true,
+				Action: func(ctx context.Context, cmd *cli.Command) error {
+					opts, rest, err := parseExecArgs(cmd.Args().Slice())
+					if err != nil {
+						return err
+					}
+					if len(rest) < 2 {
+						return cli.Exit("requires a sandbox name and a command", 1)
+					}
+					return mgr.Exec(ctx, rest[0], opts, rest[1:])
 				},
 			},
 			{
