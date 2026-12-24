@@ -58,6 +58,7 @@ type Spec struct {
 	Shares     []string // Mac directories, visible at the same path in the VM
 	PublishAll bool     // publish ports on all interfaces unless told otherwise
 	Dir        string   // state directory, ~/.gocker/engine
+	ConfigFile string   // the user's daemon.json; may not exist
 }
 
 // Name returns the VM's name, which is also the prefix of its data volume.
@@ -148,7 +149,7 @@ func (v *VM) start(ctx context.Context, progress func(string)) error {
 			return err
 		}
 	}
-	hash, err := InstallAgent(ctx, v.Spec.agentDir())
+	hash, err := v.install(ctx)
 	if err != nil {
 		return err
 	}
@@ -193,6 +194,40 @@ func (v *VM) start(ctx context.Context, progress func(string)) error {
 		return fmt.Errorf("creating the Docker VM: %s", errText(stderr, err))
 	}
 	return nil
+}
+
+// install puts the helper and the user's engine settings where the VM finds
+// them, and returns a hash of both.
+func (v *VM) install(ctx context.Context) (hash string, err error) {
+	if hash, err = v.contentHash(ctx); err != nil {
+		return "", err
+	}
+	dst := filepath.Join(v.Spec.agentDir(), "daemon.json")
+	data, err := os.ReadFile(v.Spec.ConfigFile)
+	if errors.Is(err, os.ErrNotExist) || v.Spec.ConfigFile == "" {
+		if err := os.Remove(dst); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		return hash, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if !json.Valid(data) { // Docker Engine would refuse to start
+		return "", fmt.Errorf("%s is not valid JSON", v.Spec.ConfigFile)
+	}
+	return hash, fsutil.WriteFileAtomic(dst, data, 0o644)
+}
+
+func (v *VM) contentHash(ctx context.Context) (string, error) {
+	hash, err := InstallAgent(ctx, v.Spec.agentDir())
+	if err != nil {
+		return "", err
+	}
+	if data, err := os.ReadFile(v.Spec.ConfigFile); err == nil {
+		hash += "-" + specHash([]string{string(data)})
+	}
+	return hash, nil
 }
 
 // createArgs returns everything after `container run --label <spec>`.
@@ -294,7 +329,7 @@ func (v *VM) settled(ctx context.Context) (State, string, error) {
 // Outdated reports whether the running VM was created with other settings
 // than the current ones, which then need a restart to apply.
 func (v *VM) Outdated(ctx context.Context) bool {
-	hash, err := InstallAgent(ctx, v.Spec.agentDir())
+	hash, err := v.contentHash(ctx)
 	if err != nil {
 		return false
 	}

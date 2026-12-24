@@ -119,12 +119,17 @@ func relayUDP(c net.Conn, s mux.Stream) {
 func serveControl(s mux.Stream) {
 	defer func() { _ = s.Close() }()
 	in, out := json.NewDecoder(s), json.NewEncoder(s)
+	measured := time.Now()
 	for {
 		var req mux.ProbeRequest
 		if in.Decode(&req) != nil {
 			return
 		}
-		if req.AdjustClock != 0 {
+		// Apple's runtime also sets the clock now and then. If it has since the
+		// measurement, the correction is out of date.
+		now := time.Now()
+		changed := now.Round(0).Sub(measured.Round(0)) - now.Sub(measured)
+		if req.AdjustClock != 0 && changed.Abs() < 200*time.Millisecond {
 			tv := unix.NsecToTimeval(time.Now().Add(req.AdjustClock).UnixNano())
 			if err := unix.Settimeofday(&tv); err != nil {
 				log.Printf("clock is off by %s and could not be set: %v", -req.AdjustClock, err)
@@ -134,7 +139,8 @@ func serveControl(s mux.Stream) {
 		if err == nil {
 			_ = c.Close()
 		}
-		if out.Encode(mux.ProbeReply{EngineReady: err == nil, Now: time.Now().UnixNano()}) != nil {
+		measured = time.Now()
+		if out.Encode(mux.ProbeReply{EngineReady: err == nil, Now: measured.UnixNano()}) != nil {
 			return
 		}
 	}

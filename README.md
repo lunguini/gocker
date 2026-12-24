@@ -6,21 +6,22 @@
 
 Docker-compatible CLI and API daemon for [Apple Container](https://github.com/apple/container) on macOS 26+. Also runs natively on Linux via containerd/nerdctl.
 
-Every container runs as a lightweight Linux microVM backed by Apple's `Virtualization.framework` — hardware-level isolation, not just namespaces.
+Two ways to run containers, plus sandboxes for coding agents:
+
+- **Docker Engine in one Apple Container VM** (`shared` and `hybrid` isolation). Full Docker compatibility, because it *is* Docker Engine: Compose, Buildx, Testcontainers, ports on localhost. See [Docker Engine mode](docs/docker-engine.md).
+- **One microVM per container** (`full` isolation), backed by Apple's `Virtualization.framework`, with a Docker-like CLI.
 
 ## Why gocker?
 
 | | Docker Desktop | gocker |
 |---|---|---|
-| **How it works** | Runs a hidden Linux VM, then runs containers inside it | Each container *is* its own lightweight VM — native on Apple Silicon |
+| **How it works** | Runs a hidden Linux VM, then runs containers inside it | The same with an Apple Container VM, or a lightweight VM per container |
 | **Setup** | Download installer, sign in, allocate resources | `gocker setup` — one command, done |
 | **CLI** | `docker run`, `docker ps`, ... | Same commands — just swap `docker` for `gocker` |
 | **Compose** | `docker compose up` | `gocker compose up` — same compose files |
 | **AI sandboxing** | `docker sandbox` — requires Docker Desktop | `gocker sandbox run claude ./` — native, no Docker needed |
-| **Tooling** | Portainer, lazydocker, Testcontainers | Same tools — gocker exposes a Docker-compatible API |
-| **Overhead** | Docker Desktop daemon, ~2GB RAM idle | Single static binary, no background daemon required |
-| **Binary size** | ~60MB CLI + ~2GB app bundle | ~10MB standalone binary |
-| **Isolation** | Process-level (namespaces/cgroups) | Hardware-level (Apple Virtualization.framework) |
+| **Tooling** | Portainer, lazydocker, Testcontainers | Same tools, talking to Docker Engine |
+| **Isolation** | Process-level (namespaces/cgroups) | Process-level in `shared`, hardware-level in `full` and for sandboxes |
 | **Linux support** | Docker Engine | gocker + nerdctl (same CLI, same behavior) |
 | **License** | Proprietary (free tier) | Apache 2.0 (fully open source) |
 
@@ -47,7 +48,7 @@ go install github.com/lunguini/gocker@latest
 gocker setup
 
 # Run a container
-gocker run ubuntu:latest echo "hello from a microVM"
+gocker run ubuntu:latest echo "hello"
 
 # Run an interactive container
 gocker run -it ubuntu:latest /bin/bash
@@ -58,6 +59,7 @@ gocker run -it ubuntu:latest /bin/bash
 `gocker setup` is the first-run flow. It checks prerequisites, installs Apple Container CLI if missing, and then runs a short interactive wizard:
 
 - **Isolation mode** — `full` / `hybrid` / `shared` (see [Isolation Modes](#isolation-modes)). The prompt explains the trade-offs.
+- **Docker Engine** — offered for `shared` and `hybrid`; the default for new setups.
 - **VM resources** — CPU and memory for the shared VM, defaulted from your host specs and chosen mode.
 - **Shell integration** *(opt-in)* — adds `DOCKER_HOST` and `TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE` to your shell rc (`bash` / `zsh` / `fish`), inside sentinel-marked blocks. Skipped if your rc already exports DOCKER_HOST to the gocker socket.
 - **Docker context** *(opt-in)* — creates a `gocker` docker context and makes it active, so `docker` commands route through gocker.
@@ -113,11 +115,14 @@ Supports `-f <file>` for custom compose file paths and `-p <name>` for project n
 
 ## AI Agent Sandboxing
 
-The killer feature. Run AI agents in hardware-isolated microVMs with host configs synced automatically:
+Run coding agents in a VM of their own, with an enforced network allowlist and your API key kept outside:
 
 ```bash
-# Run Claude Code in a sandbox (mounts current dir as /workspace)
+# Run Claude Code in a sandbox with access to the current folder
 gocker sandbox run claude ./
+
+# Only allow GitHub and npm (the agent's own API always works)
+gocker sandbox run claude ./ --network-policy deny --allow-host github --allow-host npm
 
 # Run with a custom name
 gocker sandbox run claude ./ --name my-project
@@ -133,19 +138,12 @@ gocker sandbox stop my-project
 gocker sandbox rm my-project
 ```
 
-Sandboxes automatically:
-- Mount your workspace into the VM
-- Sync host Claude settings (plugins, marketplaces) with sandbox-safe defaults
-- Sync Claude Code sessions — `/resume` works across host and sandbox
-- Forward `ANTHROPIC_API_KEY` from your environment
-- Allocate 4GB memory for Claude Code
+- The workspace is mounted at its own path; nothing else of your Mac is visible.
+- Network rules are enforced on the Mac, outside the VM. Even root in the sandbox cannot change them.
+- `ANTHROPIC_API_KEY` is added to requests outside the sandbox, which never sees it.
+- Claude settings are copied in without hooks, credentials or account data.
 
-Session sync can be disabled in `~/.gocker/config.yaml`:
-
-```yaml
-sandbox:
-  syncClaudeSession: false
-```
+Details and limits: [Sandboxes](docs/sandbox.md).
 
 ## Isolation Modes
 
@@ -157,15 +155,17 @@ isolation: hybrid  # full | hybrid | shared
 
 | Mode | Behavior |
 |------|----------|
-| `full` | Every container is its own microVM (default, maximum isolation) |
-| `hybrid` | Compose and run share a persistent VM; sandboxes always get dedicated microVMs |
-| `shared` | Everything in one VM (most resource-efficient, container-level isolation only) |
+| `shared` | Containers share one VM with Docker Engine. What `gocker setup` suggests |
+| `hybrid` | The same as `shared` |
+| `full` | Every container is its own microVM. Strongest isolation, but only part of Docker's features ([list](docs/docker-compatibility.md)) |
+
+Sandboxes always get a VM of their own. Without a config file, gocker uses `full`.
 
 Override per-command: `gocker --isolation full compose up`
 
 ## Docker API & Portainer
 
-gocker includes a Docker-compatible REST API daemon. Existing Docker tools like Portainer, lazydocker, and Testcontainers work out of the box.
+Docker tools like Portainer, lazydocker, and Testcontainers connect to `~/.gocker/gocker.sock`. In `shared` and `hybrid` isolation they talk to Docker Engine. In `full` isolation gocker emulates a part of the API.
 
 ### Portainer setup
 
@@ -180,16 +180,13 @@ gocker run -d -p 9443:9443 --name portainer -v ~/.gocker/gocker.sock:/var/run/do
 # Open https://localhost:9443
 ```
 
-> **Note:** Mount `~/.gocker/gocker.sock` (not `/var/run/docker.sock`) as the host-side socket path. The container-side path stays `/var/run/docker.sock` since that's where tools expect it.
-
 ### Daemon management
 
 ```bash
 gocker daemon start          # Start API daemon
 gocker daemon stop           # Stop API daemon
 gocker daemon status         # Show daemon + shared VM status
-gocker daemon vm status      # Shared VM status (hybrid/shared modes)
-gocker daemon vm stop        # Stop the shared VM
+gocker daemon autostart on   # Start at login (Docker Engine mode)
 ```
 
 ## AI Agent Integration
@@ -225,10 +222,13 @@ docker build -t myimg .                     gocker build -t myimg .
 
 ### Known differences
 
+With Docker Engine: ports are published on localhost only unless you ask for more, and only shared folders can be mounted. See [what to expect](docs/docker-engine.md#what-to-expect).
+
+In `full` isolation:
+
 | Docker flag | gocker behavior |
 |-------------|-----------------|
 | `--restart=always` | Accepted with warning (not supported by Apple Container CLI) |
-| `-v /var/run/docker.sock:...` | Use `-v ~/.gocker/gocker.sock:...` instead |
 | `docker login` | Use `container registry login` directly |
 
 ### Socket path
@@ -280,6 +280,8 @@ make install        # Build and install to /usr/local/bin
 make test           # Run tests
 make lint           # Run linter
 make smoke          # End-to-end smoke test
+make acceptance     # Docker Engine mode with the real docker CLI
+make resilience     # Crash and hang recovery of Docker Engine mode
 make benchmark      # Performance comparison vs Docker Desktop
 ```
 
@@ -318,9 +320,6 @@ make template-push          # Build and push all template images
 **Planned work** is tracked as GitHub issues with the `roadmap` label:
 [github.com/lunguini/gocker/issues?q=label%3Aroadmap](https://github.com/lunguini/gocker/issues?q=label%3Aroadmap).
 
-Current top items: Docker API `/containers/{id}/attach` for `docker run -it`, `/containers/{id}/wait`
-for `docker run -d` exit codes, image-pull performance tuning, sandbox network-policy enforcement,
-and Codex/Gemini agent templates.
 
 ## License
 

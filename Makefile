@@ -3,7 +3,7 @@ VERSION := $(shell git describe --tags --always --dirty 2>/dev/null || echo "0.2
 LDFLAGS := -ldflags "-X main.version=$(VERSION)"
 DOCKER_REPO := docker.io/adyjay/gocker
 
-.PHONY: agent build build-linux install test test-integration test-all lint clean smoke benchmark e2e e2e-docker-api e2e-all compat-audit \
+.PHONY: agent acceptance resilience build build-linux install test test-integration test-all lint clean smoke benchmark e2e e2e-docker-api e2e-all compat-audit \
 	template-build-claude template-push-claude \
 	template-build-base template-push-base \
 	template-build template-push
@@ -84,6 +84,15 @@ e2e-docker-api:  ## Run the same scenarios via `docker compose` against gocker.s
 	@E2E_MODE=docker-api ./test/e2e/run-all.sh
 
 e2e-all: e2e e2e-docker-api  ## Run both e2e passes back-to-back
+
+# Both need macOS with Apple Container and use a separate test VM.
+ENGINE_TEST_HOME ?= $(CURDIR)/.enginetest
+
+acceptance: build  ## Docker Engine mode with the real docker CLI
+	@test/engine/with-test-vm.sh "$(ENGINE_TEST_HOME)" test/engine/acceptance.sh
+
+resilience: build  ## Crash and hang recovery of Docker Engine mode
+	@test/engine/with-test-vm.sh "$(ENGINE_TEST_HOME)" test/engine/resilience.sh
 
 benchmark: install
 	@bash test/benchmark.sh

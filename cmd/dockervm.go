@@ -32,6 +32,7 @@ func engineSpec(cfg *config.Config) enginevm.Spec {
 		Shares:     sharedDirs(cfg.SharedVM.EffectiveWorkspaceDirs()),
 		PublishAll: cfg.SharedVM.Publish == "all",
 		Dir:        filepath.Join(gockerDir(), "engine"),
+		ConfigFile: filepath.Join(gockerDir(), "daemon.json"),
 	}
 }
 

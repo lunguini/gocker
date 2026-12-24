@@ -1,6 +1,7 @@
 # Docker Compatibility Matrix
 
-Status of gocker's compatibility with Docker CLI commands and Engine API endpoints.
+Status of gocker's own implementation of Docker CLI commands and Engine API endpoints. It is used in `full` isolation, on Linux, and
+with `sharedVM.engine: nerdctl`. In [Docker Engine mode](docker-engine.md) none of this applies: commands go to the real `docker` CLI and engine.
 
 **Legend:** yes | partial | no
 

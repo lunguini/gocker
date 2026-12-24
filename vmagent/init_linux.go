@@ -33,9 +33,15 @@ func runInit(engineArgs []string) error {
 	return superviseEngine(engineArgs, stop)
 }
 
+// engineConfig is the user's ~/.gocker/daemon.json.
+const engineConfig = "/gocker/daemon.json"
+
 // superviseEngine restarts dockerd when it dies. It must not take the VM with
-// it: containers survive a dockerd restart, a VM restart kills them.
+// it: the link, and with it every client, would go down as well.
 func superviseEngine(args []string, stop <-chan os.Signal) error {
+	if _, err := os.Stat(engineConfig); err == nil {
+		args = append(args, "--config-file="+engineConfig)
+	}
 	backoff := time.Second
 	for {
 		started := time.Now()
