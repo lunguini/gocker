@@ -32,6 +32,7 @@ type Daemon struct {
 	sup     *Supervisor
 	ports   *forwarder
 	files   *fileEvents // nil if turned off
+	host    *hostPorts
 	proxy   *httputil.ReverseProxy
 	client  *http.Client
 	sockets []string
@@ -48,6 +49,9 @@ func NewDaemon(vm *VM, version string, sockets []string) *Daemon {
 	vm.daemonSocket = sockets[0]
 	d.sup = newSupervisor(vm, d.onReady)
 	d.ports = newForwarder(d.openPort, vm.logf)
+	d.host = &hostPorts{changed: d.syncPorts, open: func() (mux.Stream, error) {
+		return d.openPort(context.Background(), mux.KindPorts, mux.Target{})
+	}}
 	transport := &http.Transport{
 		DialContext:        func(ctx context.Context, _, _ string) (net.Conn, error) { return d.sup.dialEngine(ctx) },
 		DisableCompression: true,
@@ -106,6 +110,7 @@ func (d *Daemon) Serve(ctx context.Context, l net.Listener) error {
 		err = nil
 	}
 	d.sup.Close()
+	d.host.follow(false)
 	d.ports.closeAll()
 	if d.files != nil {
 		d.files.watch(nil)
@@ -364,7 +369,9 @@ func (d *Daemon) syncPorts() {
 	}
 	want := map[Port]bool{}
 	var sources []string
+	onHost := false
 	for _, c := range list {
+		onHost = onHost || c.HostConfig.NetworkMode == "host"
 		for _, m := range c.Mounts {
 			if m.Type == "bind" {
 				sources = append(sources, m.Source)
@@ -373,6 +380,9 @@ func (d *Daemon) syncPorts() {
 		for _, p := range c.published() {
 			want[p] = true
 		}
+	}
+	for _, p := range d.host.follow(onHost) {
+		want[Port{Proto: p.Proto, HostIP: d.defaultIP(), Port: p.Port}] = true
 	}
 	d.ports.sync(want)
 	if d.files != nil {
@@ -401,6 +411,7 @@ func (d *Daemon) onReady(sess *mux.Session) {
 		gone := d.sup.sess == nil || d.sup.sess == sess
 		d.sup.mu.Unlock()
 		if gone {
+			d.host.follow(false)
 			d.ports.closeAll()
 			if d.files != nil {
 				d.files.watch(nil)

@@ -108,6 +108,13 @@ func serveHost(kind string, t mux.Target, accept func() (mux.Stream, error)) err
 		}
 		raiseFileEvents(s)
 		return nil
+	case mux.KindPorts:
+		s, err := accept()
+		if err != nil {
+			return err
+		}
+		reportHostPorts(s)
+		return nil
 	case mux.KindControl:
 		s, err := accept()
 		if err != nil {

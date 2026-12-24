@@ -38,6 +38,7 @@ localhost:8080 ─────────────────────�
 | | |
 |---|---|
 | Ports | `-p 8080:80` listens on `localhost`. Use `-p 0.0.0.0:8080:80` or `publish: all` to reach it from other machines |
+| `--network host` | The network is the VM's. TCP ports, and UDP ports below 32768, that the container listens on appear on the Mac's `localhost` within a second or two |
 | Bind mounts | Folders in `workspaceDirs`, `/tmp` and `/var/folders`, at the same path. Others are refused with a message |
 | The Mac from a container | `host.docker.internal`, including services that listen on localhost only |
 | SSH agent | Mount `/run/host-services/ssh-auth.sock`, as with Docker Desktop |
@@ -46,8 +47,6 @@ localhost:8080 ─────────────────────�
 | amd64 images | `--platform linux/amd64`, through Rosetta (`softwareupdate --install-rosetta`) |
 | No `docker` CLI on the Mac | `gocker <command>` uses the one in the VM |
 | Engine settings | `~/.gocker/daemon.json` (Docker's format), then `gocker daemon restart --vm` |
-
-Not supported: `--network host` ports on the Mac.
 
 ## Commands
 

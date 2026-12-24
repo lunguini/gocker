@@ -175,9 +175,10 @@ func liftAddresses(host map[string]any) map[string]string {
 
 // runningContainer is the part of a container summary that sync needs.
 type runningContainer struct {
-	Labels map[string]string
-	Mounts []struct{ Type, Source string }
-	Ports  []struct {
+	Labels     map[string]string
+	HostConfig struct{ NetworkMode string }
+	Mounts     []struct{ Type, Source string }
+	Ports      []struct {
 		IP          string
 		PrivatePort int
 		PublicPort  int

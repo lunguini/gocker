@@ -30,6 +30,7 @@ const (
 	KindDial    = "dial"     // host -> VM: connect to Net/Addr
 	KindUDP     = "udp"      // host -> VM: exchange datagrams with Addr, see WritePacket
 	KindFiles   = "files"    // host -> VM: changed files, one JSON FileChange per line
+	KindPorts   = "ports"    // VM's answer: a JSON list of ListenPort whenever it changes
 	KindControl = "control"  // host -> VM: JSON requests, one per line
 	KindHost    = "host"     // VM -> host: connect to a port on the host's loopback
 	KindSSH     = "ssh-auth" // VM -> host: the user's SSH agent
@@ -257,6 +258,12 @@ type FileChange struct {
 	Gone  bool   `json:"gone,omitempty"`
 	Size  int64  `json:"size,omitempty"`
 	Mtime int64  `json:"mtime,omitempty"` // Unix nanoseconds
+}
+
+// ListenPort is a port that a container with --network host listens on.
+type ListenPort struct {
+	Proto string `json:"proto"` // tcp or udp
+	Port  int    `json:"port"`
 }
 
 // ProbeRequest asks the VM for its state, over a KindControl stream.

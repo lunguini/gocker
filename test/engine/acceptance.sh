@@ -10,7 +10,7 @@ set -uo pipefail
 
 GOCKER=${GOCKER:-gocker}
 IMAGE=${IMAGE:-mirror.gcr.io/library/alpine:3.22}
-PARTS="run io files ports udp hostaccess compose build api lifecycle"
+PARTS="run io files ports udp hostnet hostaccess compose build api lifecycle"
 SOCK="$HOME/.gocker/gocker.sock"
 
 d() { "$GOCKER" "$@"; }
@@ -108,6 +108,13 @@ part_ports() {
   d start acc-p1 >/dev/null
   is "back after start" "$(curl -s --retry 3 --retry-connrefused --retry-delay 1 http://localhost:18080)" web
   d rm -f acc-p1 acc-p2 >/dev/null
+}
+
+part_hostnet() {
+  d run -d --name acc-hn --network host "$IMAGE" sh -c "echo from-host-net >/tmp/f; nc -lk -p 18092 -e cat /tmp/f" >/dev/null
+  has "port of a --network host container" "$(wait_for bash -c "nc -w 2 127.0.0.1 18092 </dev/null | grep -q from-host-net"; nc -w 2 127.0.0.1 18092 </dev/null)" "from-host-net"
+  d rm -f acc-hn >/dev/null; sleep 1
+  is "closed after it is removed" "$(nc -z -w 1 127.0.0.1 18092 2>/dev/null; echo $?)" 1
 }
 
 part_udp() {
