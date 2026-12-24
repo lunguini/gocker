@@ -193,25 +193,14 @@ func runDockerCLI(ctx context.Context, cfg *config.Config, args []string) error 
 		argv = append(argv, "-w", cwd)
 	}
 	// By name only: values, which may be secret, stay out of the arguments.
-	for _, e := range os.Environ() {
-		if name, _, _ := strings.Cut(e, "="); forwardedToVM(name) {
-			argv = append(argv, "-e", name)
-		}
+	for _, name := range forwardedEnv(args, cwd, os.Environ()) {
+		argv = append(argv, "-e", name)
 	}
 	argv = append(argv,
 		"-e", "DOCKER_HOST=unix:///run/gocker/docker.sock", // gocker's own, for ports and the like
 		"-e", "DOCKER_CONFIG=/var/lib/docker/gocker-cli", // logins are kept with the data
 		spec.Name(), "docker")
 	return syscall.Exec(rt.BinaryPath(), append(argv, args...), os.Environ())
-}
-
-// forwardedToVM reports whether a variable makes sense for the docker CLI in
-// the VM. Compose files may refer to any the user has set.
-func forwardedToVM(name string) bool {
-	if name == "" || strings.HasPrefix(name, "DOCKER_") || strings.HasPrefix(name, "SSH_") || strings.HasPrefix(name, "XPC_") || strings.HasPrefix(name, "__") {
-		return false
-	}
-	return !slices.Contains([]string{"PATH", "HOME", "PWD", "OLDPWD", "SHELL", "TMPDIR", "USER", "LOGNAME", "SHLVL", "_"}, name)
 }
 
 // hostDockerCLI finds a docker CLI that is not gocker under another name.

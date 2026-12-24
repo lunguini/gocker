@@ -29,7 +29,7 @@ func TestWatchedDirs(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := watchedDirs([]string{root + "/a/b", root + "/a", root + "/a-b", file, "/etc/hosts", root + "/gone"}, []string{root})
-	if want := []string{root + "/a", root + "/a-b", root + "/c"}; !slices.Equal(got, want) {
+	if want := []string{root + "/a", root + "/a-b", file}; !slices.Equal(got, want) {
 		t.Errorf("got %v, want %v", got, want)
 	}
 }

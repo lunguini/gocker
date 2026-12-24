@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/lunguini/gocker/config"
@@ -204,6 +205,9 @@ func newSandboxCmd(eng engine.Runtime) *cli.Command {
 					}
 					if len(rest) < 2 {
 						return cli.Exit("requires a sandbox name and a command", 1)
+					}
+					if slices.Contains(opts.Flags, "-d") { // the VM stops with the last session
+						return cli.Exit("sandbox exec cannot detach; run the command in the background of 'gocker sandbox attach', or use 'gocker sandbox run --detach --entrypoint'", 1)
 					}
 					return mgr.Exec(ctx, rest[0], opts, rest[1:])
 				},

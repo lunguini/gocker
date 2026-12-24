@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -147,7 +148,8 @@ func (m *Manager) create(ctx context.Context, opts RunOptions, tmpl *AgentTempla
 
 // background leaves a sandbox running with nobody connected to it.
 func (m *Manager) background(ctx context.Context, state *SandboxState) error {
-	err := m.inSession(ctx, state, func() error {
+	warnMissingKeys(state)
+	err := m.inSession(ctx, state, func(context.Context) error {
 		return UpdateState(state.Name, func(s *SandboxState) { s.Background = true })
 	})
 	if err == nil {
@@ -277,12 +279,9 @@ func parseImageCommand(inspect []byte) (entry, cmd []string, err error) {
 
 // session runs the agent.
 func (m *Manager) session(ctx context.Context, state *SandboxState) error {
-	return m.inSession(ctx, state, func() error {
-		for _, name := range missingKeys(state) {
-			fmt.Fprintf(os.Stderr, "Warning: %s is not set, so the agent cannot use the %s API. It was set when the sandbox was created.\n", keyEnv(name), name)
-		}
-		command := append([]string{helper, "enter"}, waitFlag(state)...)
-		command = append(append(command, "--"), state.Command...)
+	return m.inSession(ctx, state, func(ctx context.Context) error {
+		warnMissingKeys(state)
+		command := append(m.enter(state), state.Command...)
 		defer fmt.Fprintf(os.Stderr, "Sandbox %q was kept. Run the same command to continue, or 'gocker sandbox rm %s' to delete it.\n", state.Name, state.Name)
 		return m.eng.ContainerExec(ctx, state.ContainerID, engine.ExecOptions{Interactive: true, TTY: termx.StdinIsTTY()}, command)
 	})
@@ -290,15 +289,22 @@ func (m *Manager) session(ctx context.Context, state *SandboxState) error {
 
 // inSession calls run with the sandbox up. It starts the sandbox if necessary
 // and stops it when the last session ends, which frees its memory.
-func (m *Manager) inSession(ctx context.Context, state *SandboxState, run func() error) error {
+func (m *Manager) inSession(ctx context.Context, state *SandboxState, run func(context.Context) error) error {
 	end, err := beginSession(state.Name)
 	if err != nil {
 		return err
 	}
+	// Ctrl-C is for the command, which receives it too. gocker itself must
+	// live on to stop the VM.
+	ctrlC := make(chan os.Signal, 1)
+	signal.Notify(ctrlC, os.Interrupt)
+	defer signal.Stop(ctrlC)
+	ctx, cancel := signal.NotifyContext(ctx, syscall.SIGTERM, syscall.SIGHUP)
+	defer cancel()
 	// Nobody can stop it from here on.
 	err = m.ensureRunning(ctx, state)
 	if err == nil {
-		err = run()
+		err = run(ctx)
 	}
 	stopErr := end(func() error {
 		now, err := LoadState(state.Name)
@@ -329,6 +335,18 @@ func (m *Manager) ensureRunning(ctx context.Context, state *SandboxState) error 
 		_ = UpdateState(state.Name, func(s *SandboxState) { s.Status = "running" })
 	}
 	return m.startGuard(state)
+}
+
+// enter is the prefix of commands run in a sandbox. It sets up the agent's
+// config and waits for the guard's network.
+func (m *Manager) enter(state *SandboxState) []string {
+	return append(append([]string{helper, "enter"}, waitFlag(state)...), "--")
+}
+
+func warnMissingKeys(state *SandboxState) {
+	for _, name := range missingKeys(state) {
+		fmt.Fprintf(os.Stderr, "Warning: %s is not set, so the agent cannot use the %s API. It was set when the sandbox was created.\n", keyEnv(name), name)
+	}
 }
 
 func keyEnv(injector string) string {
@@ -381,7 +399,40 @@ func (m *Manager) startGuard(state *SandboxState) error {
 	if !state.Guarded {
 		return nil
 	}
+	replaceGuardWithoutKeys(state)
 	return m.spawn(state)
+}
+
+// guardInfo is what a guard writes into its lock file.
+type guardInfo struct {
+	PID  int      `json:"pid"`
+	Keys []string `json:"keys"`
+}
+
+// replaceGuardWithoutKeys ends a guard that was started from a shell without
+// an API key that this one has. The new guard takes over the connection.
+func replaceGuardWithoutKeys(state *SandboxState) {
+	lock, err := os.Open(filepath.Join(filesDir(state.Name), "guard.lock"))
+	if err != nil {
+		return
+	}
+	defer func() { _ = lock.Close() }()
+	if syscall.Flock(int(lock.Fd()), syscall.LOCK_SH|syscall.LOCK_NB) == nil {
+		return // no guard; closing the file unlocks it
+	}
+	var info guardInfo
+	if json.NewDecoder(lock).Decode(&info) != nil || info.PID <= 1 {
+		return
+	}
+	missing := func(name string) bool { return os.Getenv(keyEnv(name)) != "" && !slices.Contains(info.Keys, name) }
+	if !slices.ContainsFunc(state.Injected, missing) {
+		return
+	}
+	// The number could belong to another process by now.
+	command, err := exec.Command("ps", "-o", "command=", "-p", strconv.Itoa(info.PID)).Output()
+	if err == nil && strings.HasSuffix(strings.TrimSpace(string(command)), " sandbox guard "+state.Name) {
+		_ = syscall.Kill(info.PID, syscall.SIGTERM)
+	}
 }
 
 func spawnGuard(state *SandboxState) error {
@@ -431,6 +482,18 @@ func (m *Manager) Guard(ctx context.Context, name string) error {
 			return nil // already guarded
 		}
 		time.Sleep(100 * time.Millisecond)
+	}
+	info := guardInfo{PID: os.Getpid()}
+	for _, in := range state.Injected {
+		if os.Getenv(keyEnv(in)) != "" {
+			info.Keys = append(info.Keys, in)
+		}
+	}
+	if err := lock.Truncate(0); err != nil {
+		return err
+	}
+	if err := json.NewEncoder(lock).Encode(info); err != nil {
+		return err
 	}
 	log, err := guard.OpenLog(networkLog(name))
 	if err != nil {

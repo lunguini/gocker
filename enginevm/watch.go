@@ -6,7 +6,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -181,22 +180,18 @@ func (f *fileEvents) forward(r io.Reader) error {
 	}
 }
 
-// watchedDirs returns the folders to watch for the given bind mount sources:
-// those on the Mac, without ones inside others.
+// watchedDirs returns the paths to watch for the given bind mount sources:
+// those on the Mac, without ones inside others. A single mounted file is
+// watched as such, since its folder may be the whole home folder.
 func watchedDirs(sources, shares []string) (dirs []string) {
 	for _, src := range sources {
 		src = resolve(src)
 		if !under(src, shares...) {
 			continue
 		}
-		st, err := os.Stat(src)
-		if err != nil {
-			continue
+		if _, err := os.Stat(src); err == nil {
+			dirs = append(dirs, src)
 		}
-		if !st.IsDir() {
-			src = filepath.Dir(src)
-		}
-		dirs = append(dirs, src)
 	}
 	return Outermost(dirs)
 }

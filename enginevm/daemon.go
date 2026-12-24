@@ -392,12 +392,17 @@ func (d *Daemon) syncPorts() {
 
 // onReady follows a new link: ports of containers that were started by a
 // restart policy, stopped by themselves, or removed.
-func (d *Daemon) onReady(sess *mux.Session) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	shares, err := d.vm.MountedShares(ctx)
+func (d *Daemon) onReady(sess *mux.Session) error {
+	var shares []string
+	var err error
+	for range 3 {
+		if shares, err = d.vm.MountedShares(context.Background()); err == nil {
+			break
+		}
+		time.Sleep(time.Second)
+	}
 	if err != nil {
-		d.vm.logf("reading the VM's shared folders: %v", err)
+		return fmt.Errorf("reading the VM's shared folders: %w", err)
 	}
 	d.shares.Store(&shares)
 	go func() {
@@ -418,6 +423,7 @@ func (d *Daemon) onReady(sess *mux.Session) {
 			}
 		}
 	}()
+	return nil
 }
 
 func (d *Daemon) followEvents(sess *mux.Session) error {

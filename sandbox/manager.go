@@ -429,7 +429,10 @@ func (m *Manager) Exec(ctx context.Context, name string, opts engine.ExecOptions
 	if err != nil {
 		return fmt.Errorf("sandbox %q not found", name)
 	}
-	return m.inSession(ctx, state, func() error {
+	if len(state.Command) > 0 {
+		command = append(m.enter(state), command...)
+	}
+	return m.inSession(ctx, state, func(ctx context.Context) error {
 		return m.eng.ContainerExec(ctx, state.ContainerID, opts, command)
 	})
 }

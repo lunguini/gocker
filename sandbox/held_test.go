@@ -3,11 +3,15 @@ package sandbox
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/lunguini/gocker/engine"
 	"github.com/lunguini/gocker/sandbox/guard"
@@ -115,6 +119,51 @@ func TestHeld_BackgroundStaysUpUntilStopped(t *testing.T) {
 	// Used again without --detach, it stops with the session.
 	if _ = m.Run(context.Background(), opts); rt.stops != 2 {
 		t.Errorf("stopped %d times", rt.stops)
+	}
+}
+
+func TestGuardWithoutKeyIsReplaced(t *testing.T) {
+	if exec.Command("ps", "-p", "1").Run() != nil {
+		t.Skip("ps is blocked here, e.g. by a sandbox")
+	}
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("ANTHROPIC_API_KEY", "x")
+	if err := os.MkdirAll(filesDir("s"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	state := &SandboxState{Name: "s", Guarded: true, Injected: []string{"anthropic"}}
+	for _, tc := range []struct {
+		keys   string
+		killed bool
+	}{{`["anthropic"]`, false}, {`null`, true}} {
+		// Looks like a guard and holds the lock.
+		cmd := exec.Command("sh", "-c", "while :; do sleep 0.1; done", "sandbox", "guard", "s")
+		lock, err := os.Create(filepath.Join(filesDir("s"), "guard.lock"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+			t.Fatal(err)
+		}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = fmt.Fprintf(lock, `{"pid":%d,"keys":%s}`, cmd.Process.Pid, tc.keys)
+		time.Sleep(100 * time.Millisecond)
+		replaceGuardWithoutKeys(state)
+		ended := make(chan error, 1)
+		go func() { ended <- cmd.Wait() }()
+		killed := false
+		select {
+		case <-ended: //nolint:errcheck // that it ended is what counts
+			killed = true
+		case <-time.After(500 * time.Millisecond):
+			_ = cmd.Process.Kill()
+		}
+		_ = lock.Close()
+		if killed != tc.killed {
+			t.Errorf("keys %s: ended = %v", tc.keys, killed)
+		}
 	}
 }
 

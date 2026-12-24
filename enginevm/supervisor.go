@@ -33,7 +33,7 @@ const (
 // request that needs it; later failures are repaired in the background.
 type Supervisor struct {
 	vm      *VM
-	onReady func(*mux.Session) // called for each new link, before requests
+	onReady func(*mux.Session) error // called for each new link, before requests
 
 	mu      sync.Mutex
 	sess    *mux.Session
@@ -47,7 +47,7 @@ type attempt struct {
 	err  error
 }
 
-func newSupervisor(vm *VM, onReady func(*mux.Session)) *Supervisor {
+func newSupervisor(vm *VM, onReady func(*mux.Session) error) *Supervisor {
 	return &Supervisor{vm: vm, onReady: onReady, status: Status{Phase: PhaseIdle}}
 }
 
@@ -170,7 +170,10 @@ func (s *Supervisor) bringUp(ctx context.Context) (*mux.Session, error) {
 		_ = sess.Close()
 		return nil, err
 	}
-	s.onReady(sess)
+	if err := s.onReady(sess); err != nil {
+		_ = sess.Close()
+		return nil, err
+	}
 	return sess, nil
 }
 
@@ -201,10 +204,11 @@ func (s *Supervisor) link(ctx context.Context) (*mux.Session, error) {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if state, _, ierr := s.vm.Inspect(ctx); ierr == nil && state != Running {
+		state, _, ierr := s.vm.Inspect(ctx)
+		if ierr == nil && state != Running {
 			return nil, errNotRunning
 		}
-		if timedOut {
+		if timedOut && ierr == nil { // else Apple's service may be what hangs
 			timeouts++
 		} else {
 			failures++
@@ -250,8 +254,8 @@ func (s *Supervisor) waitEngine(ctx context.Context, sess *mux.Session) error {
 		return err
 	}
 	defer func() { _ = p.s.Close() }()
-	deadline := time.Now().Add(90 * time.Second * time.Duration(loadFactor()))
-	for time.Now().Before(deadline) {
+	patience := 90 * time.Second * time.Duration(loadFactor())
+	for next := time.Now().Add(patience); ; {
 		ready, err := p.check()
 		if err != nil {
 			return fmt.Errorf("the Docker VM stopped while starting: %w", err)
@@ -264,8 +268,16 @@ func (s *Supervisor) waitEngine(ctx context.Context, sess *mux.Session) error {
 			return ctx.Err()
 		case <-time.After(150 * time.Millisecond):
 		}
+		if time.Now().After(next) {
+			// With many containers to restore, starting takes long. Ending
+			// again and again is something else.
+			if logs := s.vm.Logs(ctx, 40); strings.Count(logs, "Docker Engine exited") > 1 {
+				return fmt.Errorf("Docker Engine does not start. Its last messages:\n%s", logs) //nolint:staticcheck // product name
+			}
+			s.set(PhaseStarting, "Docker Engine is still starting")
+			next = time.Now().Add(patience)
+		}
 	}
-	return fmt.Errorf("Docker Engine did not start. Its last messages:\n%s", s.vm.Logs(ctx, 15)) //nolint:staticcheck // product name
 }
 
 const (

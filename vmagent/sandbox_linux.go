@@ -75,13 +75,20 @@ func runEnter(args []string) error {
 	}
 	path, err := exec.LookPath(argv[0])
 	if err != nil {
-		return err
+		fmt.Fprintln(os.Stderr, "gocker:", err)
+		os.Exit(127) // as a shell does
 	}
 	return syscall.Exec(path, argv, os.Environ())
 }
 
 // seed copies files that do not exist yet. The sandbox owns its copies.
 func seed(from, to string) error {
+	// `sandbox exec -u root` must not leave files the agent cannot read.
+	own := func(string) error { return nil }
+	if st, err := os.Stat(to); err == nil && os.Geteuid() == 0 {
+		sys := st.Sys().(*syscall.Stat_t)
+		own = func(path string) error { return os.Lchown(path, int(sys.Uid), int(sys.Gid)) }
+	}
 	return filepath.WalkDir(from, func(path string, d fs.DirEntry, err error) error {
 		if errors.Is(err, fs.ErrNotExist) && path == from {
 			return filepath.SkipAll
@@ -95,7 +102,13 @@ func seed(from, to string) error {
 		}
 		dst := filepath.Join(to, rel)
 		if d.IsDir() {
-			return os.MkdirAll(dst, 0o755)
+			if _, err := os.Lstat(dst); err == nil {
+				return nil
+			}
+			if err := os.MkdirAll(dst, 0o755); err != nil {
+				return err
+			}
+			return own(dst)
 		}
 		if _, err := os.Lstat(dst); err == nil {
 			return nil
@@ -104,7 +117,10 @@ func seed(from, to string) error {
 		if err != nil {
 			return err
 		}
-		return os.WriteFile(dst, data, 0o600)
+		if err := os.WriteFile(dst, data, 0o600); err != nil {
+			return err
+		}
+		return own(dst)
 	})
 }
 
