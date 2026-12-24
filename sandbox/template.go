@@ -6,6 +6,8 @@ type AgentTemplate struct {
 	EntryCmd    []string
 	EnvVars     []string // Required env var names (e.g., "ANTHROPIC_API_KEY")
 	DefaultArgs []string
+	// AllowedHosts is what the agent itself needs with a deny policy.
+	AllowedHosts []string
 }
 
 var builtinTemplates = map[string]*AgentTemplate{
@@ -15,6 +17,8 @@ var builtinTemplates = map[string]*AgentTemplate{
 		EntryCmd:    []string{"claude", "--dangerously-skip-permissions"},
 		EnvVars:     []string{"ANTHROPIC_API_KEY"},
 		DefaultArgs: []string{},
+
+		AllowedHosts: []string{"anthropic"},
 	},
 }
 

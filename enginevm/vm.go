@@ -148,7 +148,7 @@ func (v *VM) start(ctx context.Context, progress func(string)) error {
 			return err
 		}
 	}
-	hash, err := installAgent(ctx, v.Spec.agentDir())
+	hash, err := InstallAgent(ctx, v.Spec.agentDir())
 	if err != nil {
 		return err
 	}
@@ -294,7 +294,7 @@ func (v *VM) settled(ctx context.Context) (State, string, error) {
 // Outdated reports whether the running VM was created with other settings
 // than the current ones, which then need a restart to apply.
 func (v *VM) Outdated(ctx context.Context) bool {
-	hash, err := installAgent(ctx, v.Spec.agentDir())
+	hash, err := InstallAgent(ctx, v.Spec.agentDir())
 	if err != nil {
 		return false
 	}

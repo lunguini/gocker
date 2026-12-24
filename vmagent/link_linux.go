@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -116,43 +115,29 @@ func relayUDP(c net.Conn, s mux.Stream) {
 	}
 }
 
-// controlReply answers one health probe.
-type controlReply struct {
-	EngineReady bool `json:"engineReady"`
-}
-
-// serveControl answers probes, each a line with the host's time in
-// nanoseconds. A VM's clock stops while the Mac sleeps; certificates and
-// tokens fail with a clock that is behind.
+// serveControl answers the host's health probes, see mux.ProbeRequest.
 func serveControl(s mux.Stream) {
 	defer func() { _ = s.Close() }()
-	enc := json.NewEncoder(s)
-	in := bufio.NewScanner(s)
-	for in.Scan() {
-		if ns, err := strconv.ParseInt(in.Text(), 10, 64); err == nil {
-			syncClock(time.Unix(0, ns))
+	in, out := json.NewDecoder(s), json.NewEncoder(s)
+	for {
+		var req mux.ProbeRequest
+		if in.Decode(&req) != nil {
+			return
+		}
+		if req.AdjustClock != 0 {
+			tv := unix.NsecToTimeval(time.Now().Add(req.AdjustClock).UnixNano())
+			if err := unix.Settimeofday(&tv); err != nil {
+				log.Printf("clock is off by %s and could not be set: %v", -req.AdjustClock, err)
+			}
 		}
 		c, err := net.DialTimeout("unix", engineSocket, time.Second)
 		if err == nil {
 			_ = c.Close()
 		}
-		if enc.Encode(controlReply{EngineReady: err == nil}) != nil {
+		if out.Encode(mux.ProbeReply{EngineReady: err == nil, Now: time.Now().UnixNano()}) != nil {
 			return
 		}
 	}
-}
-
-func syncClock(host time.Time) {
-	drift := time.Since(host)
-	if drift.Abs() < 2*time.Second {
-		return
-	}
-	tv := unix.NsecToTimeval(host.UnixNano())
-	if err := unix.Settimeofday(&tv); err != nil {
-		log.Printf("clock is off by %s and could not be set: %v", drift, err)
-		return
-	}
-	log.Printf("clock was off by %s, corrected", drift.Round(time.Millisecond))
 }
 
 // listenHostAlias forwards connections to hostAliasIP to the Mac's loopback,

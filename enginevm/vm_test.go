@@ -90,7 +90,7 @@ func TestStartRecreatesOnlyForNewSettings(t *testing.T) {
 		t.Errorf("changed settings: ran %s", got)
 	}
 
-	hash, err := installAgent(context.Background(), vm.Spec.agentDir())
+	hash, err := InstallAgent(context.Background(), vm.Spec.agentDir())
 	if err != nil {
 		t.Fatal(err)
 	}

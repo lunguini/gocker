@@ -41,28 +41,19 @@ func NewApp(version string) *cli.Command {
 
 	// Default: everything uses the direct runtime
 	generalRTDirect := appleRT // for run, ps, exec, stop, rm, etc.
-	sandboxRTDirect := appleRT // for sandbox commands (always full in hybrid)
 
 	// In hybrid/shared mode, create a SharedVM runtime for general commands
-	if isolation == "hybrid" || isolation == "shared" {
+	// (with Docker Engine they never get here, see Passthrough).
+	if (isolation == "hybrid" || isolation == "shared") && !cfg.UsesDockerEngine(isolation) {
 		mgr := sharedvm.NewManager(appleRT, cfg.SharedVM)
-		sharedRT := sharedvm.NewSharedVMRuntime(mgr, appleRT)
-
-		generalRTDirect = sharedRT
-
-		// Sandbox: only shared in explicit "shared" mode
-		if cfg.IsolationFor("sandbox", "") == "shared" {
-			sandboxRTDirect = sharedRT
-		}
+		generalRTDirect = sharedvm.NewSharedVMRuntime(mgr, appleRT)
 	}
 
-	// generalRT/sandboxRT are runtimeSwitch instances, not the concrete
-	// runtimes above, so that the Before hook (which runs after flag
+	// generalRT is a runtimeSwitch, not the concrete runtime above, so that the Before hook (which runs after flag
 	// parsing, unlike this constructor) can swap the underlying runtime
 	// when --isolation overrides the config-resolved mode (H5). Command
 	// constructors receive the switch and never see the swap happen.
 	generalRT := newRuntimeSwitch(generalRTDirect)
-	sandboxRT := newRuntimeSwitch(sandboxRTDirect)
 
 	return &cli.Command{
 		Name:                   "gocker",
@@ -88,8 +79,8 @@ func NewApp(version string) *cli.Command {
 		Before: func(ctx context.Context, cmd *cli.Command) (context.Context, error) {
 			first := cmd.Args().First()
 
-			// --isolation re-resolves the runtimes behind generalRT/sandboxRT
-			// (both runtimeSwitch instances) now that flags are parsed. This
+			// --isolation re-resolves the runtime behind generalRT now that
+			// flags are parsed. This
 			// runs even for "setup"/"ai"/"" so `gocker --isolation shared ai`
 			// reflects the override in its printed context, though those
 			// commands skip the validation/auto-start below.
@@ -102,17 +93,12 @@ func NewApp(version string) *cli.Command {
 				}
 
 				if override != isolation {
-					newGeneral, newSandbox := appleRT, appleRT
+					newGeneral := appleRT
 					if override == "hybrid" || override == "shared" {
 						mgr := sharedvm.NewManager(appleRT, cfg.SharedVM)
-						sharedRT := sharedvm.NewSharedVMRuntime(mgr, appleRT)
-						newGeneral = sharedRT
-						if cfg.IsolationFor("sandbox", override) == "shared" {
-							newSandbox = sharedRT
-						}
+						newGeneral = sharedvm.NewSharedVMRuntime(mgr, appleRT)
 					}
 					generalRT.Store(newGeneral)
-					sandboxRT.Store(newSandbox)
 				}
 			}
 
@@ -120,10 +106,8 @@ func NewApp(version string) *cli.Command {
 				return ctx, nil
 			}
 
-			// Warn if sandbox isolation is downgraded, whether via
-			// --isolation or ~/.gocker/config.yaml.
-			if first == "sandbox" && cfg.IsolationFor("sandbox", cmd.String("isolation")) == "shared" {
-				fmt.Fprintln(os.Stderr, "⚠ Running sandbox in shared isolation mode. Agent has kernel-level access to other containers. Use \"isolation: full\" in ~/.gocker/config.yaml for hardware isolation.")
+			if first == "sandbox" && cfg.Sandbox.Isolation == "shared" {
+				fmt.Fprintln(os.Stderr, "Note: sandboxes always get their own VM; \"sandbox.isolation: shared\" in ~/.gocker/config.yaml is ignored.")
 			}
 
 			if err := appleRT.Validate(); err != nil {
@@ -158,8 +142,8 @@ func NewApp(version string) *cli.Command {
 			newRmCmd(generalRT),
 			newRmiCmd(generalRT),
 			newRunCmd(generalRT),
-			newSandboxCmd(sandboxRT),
-			newSetupCmd(appleRT), // setup always runs directly
+			newSandboxCmd(appleRT), // always a VM of its own
+			newSetupCmd(appleRT),   // setup always runs directly
 			newStartCmd(generalRT),
 			newStopCmd(generalRT),
 			newSystemCmd(generalRT, appleRT, version),

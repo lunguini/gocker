@@ -26,7 +26,7 @@ func TestAttach_FallsBackToShWhenBashMissing(t *testing.T) {
 	mock := &engine.MockRuntime{
 		ContainerExecFunc: func(ctx context.Context, nameOrID string, opts engine.ExecOptions, command []string) error {
 			gotArgs = command
-			gotInteractive = opts.Interactive && opts.TTY
+			gotInteractive = opts.Interactive
 			return nil
 		},
 	}

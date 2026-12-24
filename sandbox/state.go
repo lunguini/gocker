@@ -1,9 +1,13 @@
 package sandbox
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/lunguini/gocker/internal/fsutil"
@@ -19,6 +23,13 @@ type SandboxState struct {
 	NetworkPolicy string    `json:"network_policy"`
 	AllowedHosts  []string  `json:"allowed_hosts,omitempty"`
 	ContainerIP   string    `json:"container_ip,omitempty"`
+
+	// Command starts the agent. The VM stays up between runs of it. Empty for
+	// detached sandboxes and those made by older versions, where the agent is
+	// the VM's main process.
+	Command []string `json:"command,omitempty"`
+	// Guarded sandboxes need a guard process while they run.
+	Guarded bool `json:"guarded,omitempty"`
 }
 
 func sandboxDir() string {
@@ -29,19 +40,39 @@ func statePath(name string) string {
 	return filepath.Join(sandboxDir(), name+".json")
 }
 
+// filesDir holds a sandbox's own files: copied agent config, network log.
+func filesDir(name string) string {
+	return filepath.Join(sandboxDir(), name)
+}
+
 func lockPath() string {
 	return filepath.Join(fsutil.HomeDir(), ".gocker", "sandboxes.lock")
 }
 
 func SaveState(s *SandboxState) error {
+	return fsutil.WithLock(lockPath(), func() error { return writeState(s) })
+}
+
+func writeState(s *SandboxState) error {
+	if err := os.MkdirAll(sandboxDir(), 0o755); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(s, "", "  ")
+	if err != nil {
+		return err
+	}
+	return fsutil.WriteFileAtomic(statePath(s.Name), data, 0o644)
+}
+
+// UpdateState changes a saved state without losing concurrent changes.
+func UpdateState(name string, change func(*SandboxState)) error {
 	return fsutil.WithLock(lockPath(), func() error {
-		dir := sandboxDir()
-		_ = os.MkdirAll(dir, 0755)
-		data, err := json.MarshalIndent(s, "", "  ")
+		s, err := LoadState(name)
 		if err != nil {
 			return err
 		}
-		return fsutil.WriteFileAtomic(statePath(s.Name), data, 0644)
+		change(s)
+		return writeState(s)
 	})
 }
 
@@ -86,3 +117,17 @@ func DeleteState(name string) error {
 		return os.Remove(statePath(name))
 	})
 }
+
+// DefaultName names a sandbox after its agent and folder. Folders of the same
+// name get different sandboxes.
+func DefaultName(agent, workspace string) string {
+	base := strings.Trim(unsafeChars.ReplaceAllString(filepath.Base(workspace), "-"), "-.")
+	name := agent + "-" + base
+	if s, err := LoadState(name); err != nil || s.Workspace == workspace {
+		return name
+	}
+	sum := sha256.Sum256([]byte(workspace))
+	return name + "-" + hex.EncodeToString(sum[:3])
+}
+
+var unsafeChars = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)

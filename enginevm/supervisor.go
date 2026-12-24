@@ -182,7 +182,7 @@ func (s *Supervisor) link(ctx context.Context, limit time.Duration) (*mux.Sessio
 }
 
 func (s *Supervisor) waitEngine(ctx context.Context, sess *mux.Session) error {
-	p, err := newProbe(sess)
+	p, err := newProbe(sess, s.vm.logf)
 	if err != nil {
 		return err
 	}
@@ -213,7 +213,7 @@ const (
 // watch checks a link until it fails, then restores the engine so that ports
 // and restart policies work without waiting for the next docker command.
 func (s *Supervisor) watch(sess *mux.Session) {
-	p, err := newProbe(sess)
+	p, err := newProbe(sess, s.vm.logf)
 	for err == nil {
 		select {
 		case <-sess.Done():

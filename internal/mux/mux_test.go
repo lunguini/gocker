@@ -212,3 +212,19 @@ func BenchmarkThroughput(b *testing.B) {
 		}
 	}
 }
+
+func TestClockCorrection(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct{ trip, behind, want time.Duration }{
+		{20 * time.Millisecond, 0, 0},
+		{20 * time.Millisecond, time.Hour, time.Hour}, // the Mac slept
+		{20 * time.Millisecond, -time.Minute, -time.Minute},
+		{20 * time.Millisecond, 300 * time.Millisecond, 0},
+		{8 * time.Second, 4 * time.Second, 0}, // a busy link says nothing about the clock
+	} {
+		got := ClockCorrection(now, now.Add(tc.trip), now.Add(tc.trip/2-tc.behind))
+		if got != tc.want {
+			t.Errorf("%+v: got %s", tc, got)
+		}
+	}
+}

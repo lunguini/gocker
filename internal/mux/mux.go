@@ -247,3 +247,32 @@ func (pipeConn) RemoteAddr() net.Addr             { return pipeAddr{} }
 func (pipeConn) SetDeadline(time.Time) error      { return nil }
 func (pipeConn) SetReadDeadline(time.Time) error  { return nil }
 func (pipeConn) SetWriteDeadline(time.Time) error { return nil }
+
+// ProbeRequest asks the VM for its state, over a KindControl stream.
+type ProbeRequest struct {
+	// AdjustClock is added to the VM's clock, which stops while the Mac
+	// sleeps. It is relative so that a delayed request does no harm.
+	AdjustClock time.Duration `json:"adjustClock,omitempty"`
+}
+
+// ProbeReply is the answer to a ProbeRequest.
+type ProbeReply struct {
+	EngineReady bool  `json:"engineReady"`
+	Now         int64 `json:"now"` // the VM's clock, Unix nanoseconds
+}
+
+// ClockCorrection returns what to add to a clock that showed remote at some
+// moment between sent and received. It is zero unless the clock is clearly
+// wrong and the reading is precise enough to fix it.
+func ClockCorrection(sent, received, remote time.Time) time.Duration {
+	const tolerance, maxTrip = time.Second, 500 * time.Millisecond
+	trip := received.Sub(sent)
+	if trip > maxTrip {
+		return 0
+	}
+	off := sent.Add(trip / 2).Sub(remote)
+	if off.Abs() < tolerance {
+		return 0
+	}
+	return off
+}

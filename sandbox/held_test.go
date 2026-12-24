@@ -1,0 +1,222 @@
+package sandbox
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/lunguini/gocker/engine"
+	"github.com/lunguini/gocker/sandbox/guard"
+)
+
+const imageJSON = `[{"variants":[
+ {"platform":{"os":"linux","architecture":"amd64"},"config":{"config":{"Cmd":["wrong"]}}},
+ {"platform":{"os":"linux","architecture":"arm64"},"config":{"config":{"Entrypoint":["/entry"],"Cmd":["agent"]}}}]}]`
+
+// heldRuntime is a fake backend that records what it was asked to run.
+type heldRuntime struct {
+	*engine.MockRuntime
+	status  string
+	run     []string
+	envFile string
+	execs   [][]string
+	stops   int
+}
+
+func newHeldRuntime() *heldRuntime {
+	h := &heldRuntime{}
+	h.MockRuntime = &engine.MockRuntime{
+		ContainerInspectFunc: func(context.Context, string) ([]byte, error) {
+			if h.status == "" {
+				return []byte(`[]`), nil
+			}
+			return []byte(`[{"status":"` + h.status + `"}]`), nil
+		},
+		ExecFunc: func(context.Context, ...string) ([]byte, []byte, error) { return []byte(imageJSON), nil, nil },
+		ContainerRunFunc: func(_ context.Context, args []string, _ bool) error {
+			h.run, h.status = args, "running"
+			if i := slices.Index(args, "--env-file"); i >= 0 {
+				data, _ := os.ReadFile(args[i+1])
+				h.envFile = string(data)
+			}
+			return nil
+		},
+		ContainerExecFunc: func(_ context.Context, _ string, _ engine.ExecOptions, cmd []string) error {
+			h.execs = append(h.execs, cmd)
+			return &engine.ExitError{Code: 3}
+		},
+		ContainerStopFunc: func(context.Context, string) error { h.stops++; h.status = "stopped"; return nil },
+		ContainerStartFunc: func(context.Context, string) error {
+			h.status = "running"
+			return nil
+		},
+	}
+	return h
+}
+
+func heldOpts(t *testing.T) RunOptions {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	// The helper is not embedded in plain test builds.
+	return RunOptions{Name: "s", Agent: "custom", Workspace: t.TempDir(), ImageOverride: "img", NetworkPolicy: "allow"}
+}
+
+func skipWithoutHelper(t *testing.T) {
+	if _, err := os.Stat(filepath.Join("..", "enginevm", "agent", "vmagent-arm64.gz")); err != nil {
+		t.Skip("needs 'make agent'")
+	}
+}
+
+func TestHeld_AgentRunsInSessionsAndVMStopsAfterwards(t *testing.T) {
+	skipWithoutHelper(t)
+	opts, rt := heldOpts(t), newHeldRuntime()
+	m := &Manager{eng: rt, held: true}
+	for i := 1; i <= 2; i++ { // the second run resumes the same sandbox
+		err := m.Run(context.Background(), opts)
+		if e, ok := err.(*engine.ExitError); !ok || e.Code != 3 {
+			t.Fatalf("run %d: got %v, want the agent's exit code 3", i, err)
+		}
+		if len(rt.execs) != i || !slices.Equal(rt.execs[i-1], []string{helper, "enter", "--", "/entry", "agent"}) {
+			t.Fatalf("run %d: executed %v", i, rt.execs)
+		}
+		if rt.stops != i {
+			t.Errorf("run %d: stopped %d times", i, rt.stops)
+		}
+	}
+	if got := rt.run[len(rt.run)-1]; got != "hold" {
+		t.Errorf("main process is %q", got)
+	}
+	if want := opts.Workspace + ":" + opts.Workspace; !slices.Contains(rt.run, want) {
+		t.Errorf("workspace is not at its own path: %v", rt.run)
+	}
+}
+
+// Two terminals in one sandbox: closing one must not end the other.
+func TestHeld_SecondSessionKeepsVM(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	first, err := beginSession("s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := beginSession("s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first() {
+		t.Error("the first session ended the sandbox under the second")
+	}
+	if !second() {
+		t.Error("the last session did not end the sandbox")
+	}
+}
+
+func TestCreateArgs_DenyHasNoNetworkCard(t *testing.T) {
+	skipWithoutHelper(t)
+	opts := heldOpts(t)
+	opts.NetworkPolicy = "deny"
+	m := &Manager{eng: newHeldRuntime(), held: true}
+	args, cleanup, err := m.createArgs(context.Background(), opts, &SandboxState{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	if got := strings.Join(args, " "); !strings.Contains(got, "--network none --dns 127.0.0.1") {
+		t.Errorf("args: %s", got)
+	}
+}
+
+// The real key must appear neither in the arguments nor in the VM.
+func TestCreateArgs_KeyStaysOutside(t *testing.T) {
+	skipWithoutHelper(t)
+	opts := heldOpts(t)
+	opts.Agent = "claude"
+	t.Setenv("ANTHROPIC_API_KEY", "sk-real")
+	rt := newHeldRuntime()
+	m := &Manager{eng: rt, held: true}
+	args, cleanup, err := m.createArgs(context.Background(), opts, &SandboxState{}, GetTemplate("claude"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	env, err := os.ReadFile(args[slices.Index(args, "--env-file")+1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(env)+strings.Join(args, " "), "sk-real") {
+		t.Error("the real key was passed into the sandbox")
+	}
+	if !strings.Contains(string(env), "ANTHROPIC_API_KEY="+guard.Placeholder) || !strings.Contains(string(env), "ANTHROPIC_BASE_URL=http://127.64.0.1:8401\n") {
+		t.Errorf("env: %s", env)
+	}
+	if keys := hostKeys(GetTemplate("claude"), []string{"ANTHROPIC_API_KEY=mine"}); len(keys) > 0 {
+		t.Error("a key given with --env must be used as is")
+	}
+}
+
+func TestCheckWorkspace(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	project := filepath.Join(home, "app")
+	for _, d := range []string{project, filepath.Join(home, ".gocker", "x")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for dir, ok := range map[string]bool{project: true, home: false, filepath.Dir(home): false, "/": false, filepath.Join(home, ".gocker"): false, filepath.Join(home, ".gocker", "x"): false} {
+		if err := checkWorkspace(dir); (err == nil) != ok {
+			t.Errorf("%s: %v", dir, err)
+		}
+	}
+}
+
+func TestSeedHoldsNoSecrets(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	_ = os.MkdirAll(filepath.Join(home, ".claude"), 0o755)
+	_ = os.WriteFile(filepath.Join(home, ".claude.json"), []byte(`{"theme":"dark","oauthAccount":{"x":"SECRET"},"mcpServers":{"a":{"env":{"T":"SECRET"}}},"projects":{"/other":{"history":["SECRET"]}}}`), 0o600)
+	_ = os.WriteFile(filepath.Join(home, ".claude", "settings.json"), []byte(`{"model":"opus","hooks":{"a":"SECRET"},"apiKeyHelper":"SECRET","env":{"MY_TOKEN":"SECRET","EDITOR":"vi"}}`), 0o600)
+
+	dir := filepath.Join(t.TempDir(), "seed")
+	if err := writeSeed(dir, RunOptions{Agent: "claude", Workspace: "/ws", SyncConfig: true, SyncState: true}); err != nil {
+		t.Fatal(err)
+	}
+	all := ""
+	for _, f := range []string{".claude.json", ".claude/host-settings.json"} {
+		data, err := os.ReadFile(filepath.Join(dir, f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		all += string(data)
+	}
+	if strings.Contains(all, "SECRET") {
+		t.Errorf("secret copied:\n%s", all)
+	}
+	for _, want := range []string{`"theme": "dark"`, `"model": "opus"`, `"EDITOR": "vi"`} {
+		if !strings.Contains(all, want) {
+			t.Errorf("missing %s", want)
+		}
+	}
+	var st map[string]any
+	data, _ := os.ReadFile(filepath.Join(dir, ".claude.json"))
+	if json.Unmarshal(data, &st) != nil || st["hasCompletedOnboarding"] != true {
+		t.Errorf("state: %s", data)
+	}
+}
+
+func TestDefaultName(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	if got := DefaultName("claude", "/a/my app"); got != "claude-my-app" {
+		t.Errorf("got %q", got)
+	}
+	_ = SaveState(&SandboxState{Name: "claude-app", Workspace: "/a/app"})
+	if got := DefaultName("claude", "/a/app"); got != "claude-app" {
+		t.Errorf("same folder: got %q", got)
+	}
+	if got := DefaultName("claude", "/b/app"); got == "claude-app" || !strings.HasPrefix(got, "claude-app-") {
+		t.Errorf("other folder of the same name: got %q", got)
+	}
+}

@@ -114,7 +114,7 @@ type Subsystem struct {
 // SandboxConfig extends Subsystem with sandbox-specific settings.
 type SandboxConfig struct {
 	Isolation         string `yaml:"isolation,omitempty"`
-	SyncClaudeSession *bool  `yaml:"syncClaudeSession,omitempty"` // sync Claude Code sessions between host and sandbox (default: true)
+	SyncClaudeSession *bool  `yaml:"syncClaudeSession,omitempty"` // share Claude Code sessions between host and sandbox (default: false)
 }
 
 // Defaults returns a Config with sensible defaults.
@@ -191,12 +191,14 @@ func (c *Config) IsolationFor(subsystem, cliOverride string) string {
 	return "full"
 }
 
-// SyncClaudeSession returns whether Claude Code sessions should be synced between host and sandbox.
+// SyncClaudeSession returns whether sandboxes share the Mac's Claude Code
+// sessions. Off by default: a sandboxed agent could then edit transcripts that
+// Claude Code on the Mac resumes later.
 func (c *Config) SyncClaudeSession() bool {
 	if c.Sandbox.SyncClaudeSession != nil {
 		return *c.Sandbox.SyncClaudeSession
 	}
-	return true // default: enabled
+	return false
 }
 
 // RuntimeBinary returns the path to the container runtime binary.

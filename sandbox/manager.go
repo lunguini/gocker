@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"time"
 
@@ -33,6 +35,9 @@ func ValidateName(name string) error {
 
 type Manager struct {
 	eng engine.Runtime
+	// held sandboxes keep running between agent sessions and can be guarded.
+	// That needs the helper program for Apple's VMs.
+	held bool
 }
 
 type RunOptions struct {
@@ -49,10 +54,12 @@ type RunOptions struct {
 	SyncState       bool
 	SyncSession     bool
 	ManagedSettings bool
+	Memory          string
+	CPUs            int
 }
 
 func NewManager(eng engine.Runtime) *Manager {
-	return &Manager{eng: eng}
+	return &Manager{eng: eng, held: runtime.GOOS == "darwin"}
 }
 
 func (m *Manager) Run(ctx context.Context, opts RunOptions) error {
@@ -65,6 +72,10 @@ func (m *Manager) Run(ctx context.Context, opts RunOptions) error {
 		return err
 	}
 
+	if err := checkWorkspace(opts.Workspace); err != nil {
+		return err
+	}
+
 	existing, loadErr := LoadState(opts.Name)
 	if loadErr == nil {
 		if existing.Workspace != opts.Workspace {
@@ -72,6 +83,9 @@ func (m *Manager) Run(ctx context.Context, opts RunOptions) error {
 		}
 		switch status {
 		case "running":
+			if len(existing.Command) > 0 {
+				return m.session(ctx, existing)
+			}
 			fmt.Printf("Sandbox %q is already running, reattaching...\n", opts.Name)
 			return m.Attach(ctx, opts.Name)
 		case "stopped", "exited", "created": // Apple says stopped, nerdctl the others
@@ -79,8 +93,13 @@ func (m *Manager) Run(ctx context.Context, opts RunOptions) error {
 			if err := m.eng.ContainerStart(ctx, existing.ContainerID); err != nil {
 				return fmt.Errorf("starting sandbox container: %w", err)
 			}
-			existing.Status = "running"
-			_ = SaveState(existing)
+			_ = UpdateState(opts.Name, func(s *SandboxState) { s.Status = "running" })
+			if len(existing.Command) > 0 {
+				return m.session(ctx, existing)
+			}
+			if err := m.startGuard(existing); err != nil {
+				return err
+			}
 			if !opts.Detach {
 				return m.Attach(ctx, opts.Name)
 			}
@@ -120,6 +139,13 @@ func (m *Manager) Run(ctx context.Context, opts RunOptions) error {
 
 	if opts.EntryOverride != "" {
 		entryCmd = strings.Fields(opts.EntryOverride)
+	}
+
+	if m.held {
+		return m.create(ctx, opts, tmpl, image, entryCmd)
+	}
+	if opts.NetworkPolicy == "deny" {
+		return errors.New("--network-policy deny is only available on macOS")
 	}
 
 	// Build run args
@@ -170,8 +196,16 @@ func (m *Manager) Run(ctx context.Context, opts RunOptions) error {
 	}
 
 	// Config sync mounts
-	configMounts := GetConfigMounts(opts.Agent, opts.SyncConfig, opts.SyncState, opts.ManagedSettings)
-	args = append(args, GenerateMountFlags(configMounts)...)
+	args = append(args, GenerateMountFlags(GetConfigMounts(opts.Agent, opts.ManagedSettings))...)
+	seedDir := filepath.Join(filesDir(opts.Name), "seed")
+	if err := writeSeed(seedDir, opts); err != nil {
+		return fmt.Errorf("copying agent config: %w", err)
+	}
+	seeds, err := seedMounts(seedDir)
+	if err != nil {
+		return err
+	}
+	args = append(args, GenerateMountFlags(seeds)...)
 
 	// Session sync — mount host session dir so /resume works across host and sandbox
 	if opts.SyncSession {
@@ -337,8 +371,7 @@ func (m *Manager) Stop(ctx context.Context, name string) error {
 	if err := m.eng.ContainerStop(ctx, state.ContainerID); err != nil {
 		return err
 	}
-	state.Status = "stopped"
-	return SaveState(state)
+	return UpdateState(name, func(s *SandboxState) { s.Status = "stopped" })
 }
 
 func (m *Manager) Remove(ctx context.Context, name string) error {
@@ -354,6 +387,9 @@ func (m *Manager) Remove(ctx context.Context, name string) error {
 	if err := m.eng.ContainerRemove(ctx, state.ContainerID, true); err != nil && !errors.Is(err, engine.ErrNotFound) {
 		return err
 	}
+	if err := os.RemoveAll(filesDir(name)); err != nil { // name was validated
+		return err
+	}
 	return DeleteState(name)
 }
 
@@ -365,12 +401,15 @@ func (m *Manager) Attach(ctx context.Context, name string) error {
 	if err != nil {
 		return fmt.Errorf("sandbox %q not found", name)
 	}
+	if err := m.startGuard(state); err != nil {
+		return err
+	}
 	// Apple's container CLI has no "attach" command.
 	// Use "exec" with an interactive shell instead. Launch via /bin/sh
 	// (present in virtually every image) and upgrade to bash when
 	// available, so bash-less images don't fail with a cryptic exec error.
 	shell := []string{"/bin/sh", "-c", "command -v bash >/dev/null 2>&1 && exec bash || exec sh"}
-	return m.eng.ContainerExec(ctx, state.ContainerID, engine.ExecOptions{Interactive: true, TTY: true}, shell)
+	return m.eng.ContainerExec(ctx, state.ContainerID, engine.ExecOptions{Interactive: true, TTY: termx.StdinIsTTY()}, shell)
 }
 
 func (m *Manager) Logs(ctx context.Context, name string, follow bool) error {

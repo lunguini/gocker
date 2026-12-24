@@ -13,6 +13,10 @@ func runOpts() RunOptions {
 	return RunOptions{Name: "s", Agent: "custom", Workspace: "/ws", ImageOverride: "alpine", Detach: true}
 }
 
+// direct returns a manager as used on Linux, where the agent is the
+// container's main process.
+func direct(rt engine.Runtime) *Manager { return &Manager{eng: rt} }
+
 // ContainerRemove is never mocked in this file: Run must not delete containers.
 
 func TestRun_RefusesForeignContainer(t *testing.T) {
@@ -20,7 +24,7 @@ func TestRun_RefusesForeignContainer(t *testing.T) {
 	rt := &engine.MockRuntime{ContainerInspectFunc: func(context.Context, string) ([]byte, error) {
 		return []byte(`[{"status":"stopped"}]`), nil
 	}}
-	if err := NewManager(rt).Run(context.Background(), runOpts()); err == nil || !strings.Contains(err.Error(), "not a gocker sandbox") {
+	if err := direct(rt).Run(context.Background(), runOpts()); err == nil || !strings.Contains(err.Error(), "not a gocker sandbox") {
 		t.Errorf("got %v", err)
 	}
 }
@@ -31,7 +35,7 @@ func TestRun_UnknownStatusIsNotMissing(t *testing.T) {
 	rt := &engine.MockRuntime{ContainerInspectFunc: func(context.Context, string) ([]byte, error) {
 		return nil, errors.New("XPC connection error")
 	}}
-	if err := NewManager(rt).Run(context.Background(), runOpts()); err == nil {
+	if err := direct(rt).Run(context.Background(), runOpts()); err == nil {
 		t.Error("expected an error")
 	}
 	if _, err := LoadState("s"); err != nil {
@@ -45,7 +49,7 @@ func TestRun_OtherWorkspaceIsRefused(t *testing.T) {
 	rt := &engine.MockRuntime{ContainerInspectFunc: func(context.Context, string) ([]byte, error) {
 		return []byte(`[{"status":"running"}]`), nil
 	}}
-	if err := NewManager(rt).Run(context.Background(), runOpts()); err == nil || !strings.Contains(err.Error(), "/other/app") {
+	if err := direct(rt).Run(context.Background(), runOpts()); err == nil || !strings.Contains(err.Error(), "/other/app") {
 		t.Errorf("got %v", err)
 	}
 }
@@ -70,7 +74,7 @@ func TestRun_FailedAgentKeepsSandbox(t *testing.T) {
 			return &engine.ExitError{Code: 130}
 		},
 	}
-	err := NewManager(rt).Run(context.Background(), runOpts())
+	err := direct(rt).Run(context.Background(), runOpts())
 	if e, ok := err.(*engine.ExitError); !ok || e.Code != 130 {
 		t.Errorf("got %v, want ExitError 130", err)
 	}
@@ -85,7 +89,7 @@ func TestRun_NothingCreatedLeavesNoState(t *testing.T) {
 		ContainerInspectFunc: func(context.Context, string) ([]byte, error) { return []byte(`[]`), nil },
 		ContainerRunFunc:     func(context.Context, []string, bool) error { return errors.New("pull failed") },
 	}
-	if err := NewManager(rt).Run(context.Background(), runOpts()); err == nil {
+	if err := direct(rt).Run(context.Background(), runOpts()); err == nil {
 		t.Error("expected an error")
 	}
 	if _, err := LoadState("s"); err == nil {

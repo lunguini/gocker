@@ -23,10 +23,10 @@ var agentFS embed.FS
 
 const agentFile = "vmagent"
 
-// installAgent writes the in-VM helper to dir, which the VM mounts read-only,
+// InstallAgent writes the in-VM helper to dir, which the VM mounts read-only,
 // and returns its hash. Host and helper come from one binary, so they always
 // speak the same protocol.
-func installAgent(ctx context.Context, dir string) (hash string, err error) {
+func InstallAgent(ctx context.Context, dir string) (hash string, err error) {
 	bin, err := embeddedAgent()
 	if errors.Is(err, os.ErrNotExist) {
 		bin, err = buildAgent(ctx, dir)

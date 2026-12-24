@@ -1,17 +1,14 @@
 package enginevm
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"os"
 	"os/exec"
 	"strconv"
-	"sync"
 	"time"
 
 	"github.com/lunguini/gocker/internal/mux"
@@ -22,109 +19,7 @@ import (
 // stalls under load) nor Apple's published sockets (which lose data) are used.
 func (v *VM) dialLink(ctx context.Context, h mux.Handler) (*mux.Session, error) {
 	cmd := exec.Command(v.rt.BinaryPath(), "exec", "-i", v.Spec.Name(), agentMount+"/"+agentFile, "link")
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return nil, err
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, err
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return nil, err
-	}
-	if err := cmd.Start(); err != nil {
-		return nil, err
-	}
-	var last lastLine
-	logDone := make(chan struct{})
-	go func() {
-		defer close(logDone)
-		sc := bufio.NewScanner(stderr)
-		for sc.Scan() {
-			if !last.set(sc.Text()) {
-				v.logf("%s", sc.Text())
-			}
-		}
-	}()
-	p := &procPipe{Reader: stdout, Writer: stdin, cmd: cmd, logDone: logDone}
-
-	type result struct {
-		s   *mux.Session
-		err error
-	}
-	done := make(chan result, 1)
-	go func() {
-		s, err := mux.Client(p, h)
-		done <- result{s, err}
-	}()
-	select {
-	case r := <-done:
-		if r.err == nil {
-			if msg := last.release(); msg != "" {
-				v.logf("%s", msg)
-			}
-			return r.s, nil
-		}
-		_ = p.Close()
-		<-logDone
-		if msg := last.get(); msg != "" {
-			return nil, errors.New(msg)
-		}
-		return nil, r.err
-	case <-ctx.Done():
-		_ = p.Close()
-		return nil, ctx.Err()
-	}
-}
-
-// lastLine keeps the reason why a connection failed, for the caller to
-// report. Once connected, lines are left for the log.
-type lastLine struct {
-	mu        sync.Mutex
-	s         string
-	connected bool
-}
-
-func (l *lastLine) set(s string) (kept bool) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.s = s
-	return !l.connected
-}
-
-func (l *lastLine) get() string {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.s
-}
-
-func (l *lastLine) release() string {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.connected = true
-	return l.s
-}
-
-type procPipe struct {
-	io.Reader
-	io.Writer
-	cmd     *exec.Cmd
-	logDone chan struct{}
-	once    sync.Once
-}
-
-func (p *procPipe) Close() error {
-	p.once.Do(func() {
-		_ = p.Writer.(io.Closer).Close()
-		_ = p.cmd.Process.Kill()
-		go func() {
-			<-p.logDone
-			_ = p.cmd.Wait()
-		}()
-	})
-	return nil
+	return mux.Start(ctx, cmd, h, v.logf)
 }
 
 // serveVM handles streams that containers open towards the Mac.
@@ -168,33 +63,38 @@ func (v *VM) serveVM(kind string, t mux.Target, accept func() (mux.Stream, error
 // Without an answer in probeTimeout it ends the whole session. Closing only
 // its own stream would again wait for the VM.
 type probe struct {
-	sess *mux.Session
-	s    mux.Stream
-	dec  *json.Decoder
+	sess   *mux.Session
+	s      mux.Stream
+	dec    *json.Decoder
+	adjust time.Duration
+	logf   func(string, ...any)
 }
 
-func newProbe(sess *mux.Session) (*probe, error) {
+func newProbe(sess *mux.Session, logf func(string, ...any)) (*probe, error) {
 	timer := time.AfterFunc(probeTimeout, func() { _ = sess.Close() })
 	defer timer.Stop()
 	s, err := sess.Open(mux.KindControl, mux.Target{})
 	if err != nil {
 		return nil, err
 	}
-	return &probe{sess: sess, s: s, dec: json.NewDecoder(s)}, nil
+	return &probe{sess: sess, s: s, dec: json.NewDecoder(s), logf: logf}, nil
 }
 
 // check asks for the engine's state.
 func (p *probe) check() (engineReady bool, err error) {
 	timer := time.AfterFunc(probeTimeout, func() { _ = p.sess.Close() })
 	defer timer.Stop()
-	if _, err := fmt.Fprintf(p.s, "%d\n", time.Now().UnixNano()); err != nil {
+	sent := time.Now()
+	if err := json.NewEncoder(p.s).Encode(mux.ProbeRequest{AdjustClock: p.adjust}); err != nil {
 		return false, err
 	}
-	var reply struct {
-		EngineReady bool `json:"engineReady"`
-	}
+	var reply mux.ProbeReply
 	if err := p.dec.Decode(&reply); err != nil {
 		return false, err
+	}
+	p.adjust = mux.ClockCorrection(sent, time.Now(), time.Unix(0, reply.Now))
+	if p.adjust != 0 {
+		p.logf("the VM's clock is off by %s, correcting it", -p.adjust.Round(time.Millisecond))
 	}
 	return reply.EngineReady, nil
 }
