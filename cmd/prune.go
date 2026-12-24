@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/lunguini/gocker/engine"
+	"github.com/lunguini/gocker/enginevm"
 	"github.com/lunguini/gocker/sandbox"
 	"github.com/lunguini/gocker/sharedvm"
 	"github.com/urfave/cli/v3"
@@ -68,7 +69,7 @@ func gockerOwned() (func(name string) bool, error) {
 	}
 	return func(name string) bool {
 		name = strings.TrimPrefix(name, "/")
-		return names[name] || sharedvm.IsVMName(name)
+		return names[name] || sharedvm.IsVMName(name) || enginevm.IsOwned(name)
 	}, nil
 }
 
@@ -78,13 +79,21 @@ func confirmPrune(cmd *cli.Command, what string) error {
 	if cmd.Bool("force") {
 		return nil
 	}
-	fmt.Fprintf(os.Stderr, "WARNING! This will remove %s.\nAre you sure you want to continue? [y/N] ", what)
+	return confirm("WARNING! This will remove " + what + ".")
+}
+
+// confirm asks before something is lost. A closed stdin is a no.
+func confirm(warning string) error {
+	if os.Getenv("GOCKER_ASSUME_YES") != "" {
+		return nil
+	}
+	fmt.Fprintf(os.Stderr, "%s\nAre you sure you want to continue? [y/N] ", warning)
 	line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
 	switch strings.ToLower(strings.TrimSpace(line)) {
 	case "y", "yes":
 		return nil
 	}
-	return errors.New("prune cancelled (use -f to skip this question)")
+	return errors.New("cancelled")
 }
 
 // pruneStoppedContainers removes every container in a non-running terminal
@@ -180,7 +189,7 @@ func pruneUnusedVolumes(ctx context.Context, eng engine.Runtime) pruneReport {
 		return r
 	}
 	for _, v := range vs {
-		if v.Name == "" {
+		if v.Name == "" || enginevm.IsOwned(v.Name) {
 			continue
 		}
 		if err := eng.VolumeRemove(ctx, v.Name); err != nil {

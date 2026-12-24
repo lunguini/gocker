@@ -5,6 +5,9 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
+	"strconv"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 
@@ -48,6 +51,30 @@ type SharedVM struct {
 	CPUs          int      `yaml:"cpus,omitempty"`
 	Memory        string   `yaml:"memory,omitempty"`
 	WorkspaceDirs []string `yaml:"workspaceDirs,omitempty"` // host dirs to mount into VM
+
+	// Engine selects what runs containers in the VM: "docker" (Docker Engine)
+	// or "nerdctl" (the original implementation).
+	Engine string `yaml:"engine,omitempty"`
+	// EngineImage overrides the pinned Docker Engine image.
+	EngineImage string `yaml:"engineImage,omitempty"`
+	// Publish is where ports without an explicit address are published with
+	// Docker Engine: "localhost" (default) or "all" interfaces.
+	Publish string `yaml:"publish,omitempty"`
+	// Profile gives a separate VM with its own data, e.g. for tests.
+	Profile string `yaml:"profile,omitempty"`
+}
+
+// Values of SharedVM.Engine.
+const (
+	EngineDocker  = "docker"
+	EngineNerdctl = "nerdctl"
+)
+
+// UsesDockerEngine reports whether general commands go to Docker Engine in
+// the shared VM. isolation is the effective mode.
+func (c *Config) UsesDockerEngine(isolation string) bool {
+	return runtime.GOOS == "darwin" && c.Runtime != "nerdctl" && c.SharedVM.Engine == EngineDocker &&
+		(isolation == "hybrid" || isolation == "shared")
 }
 
 // EffectiveWorkspaceDirs returns WorkspaceDirs or defaults to user home.
@@ -56,6 +83,27 @@ func (s *SharedVM) EffectiveWorkspaceDirs() []string {
 		return s.WorkspaceDirs
 	}
 	return []string{fsutil.HomeDir()}
+}
+
+// NormalizedMemory turns the user-supplied memory spec into something Apple's
+// container CLI understands. A bare integer (e.g. "4") is treated as bytes by
+// that CLI, which then fails with "minimum memory amount allowed is 200 MiB".
+// Users almost always mean gigabytes, so append G in that case. Empty or "0"
+// falls back to 4G.
+func (s *SharedVM) NormalizedMemory() string {
+	mem := strings.TrimSpace(s.Memory)
+	if mem == "" || mem == "0" {
+		return "4G"
+	}
+	last := mem[len(mem)-1]
+	switch last {
+	case 'K', 'k', 'M', 'm', 'G', 'g', 'T', 't', 'P', 'p', 'B', 'b':
+		return mem
+	}
+	if _, err := strconv.Atoi(mem); err == nil {
+		return mem + "G"
+	}
+	return mem
 }
 
 // Subsystem allows per-subsystem isolation override.

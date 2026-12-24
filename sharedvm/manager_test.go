@@ -535,19 +535,3 @@ func TestExpandMounts_VMHasState_AssumeYesProceeds(t *testing.T) {
 		t.Error("expected /opt/data added to mounts after successful recreate")
 	}
 }
-
-// Unknown flags are fatal to Apple's CLI, missing ones break nested containers.
-func TestNestingArgs_FollowCLISupport(t *testing.T) {
-	for help, want := range map[string]string{
-		"  --name <name>": "",
-		"  --cap-add <cap>\n  --read-only   Mount the root filesystem as read-only": "--cap-add ALL",
-		"  --cap-add <cap>\n  --masked-path <path>\n  --read-only-path <path>":      "--cap-add ALL --read-only-path NONE --masked-path NONE",
-	} {
-		m := newTestManager(&engine.MockRuntime{ExecFunc: func(context.Context, ...string) ([]byte, []byte, error) {
-			return []byte(help), nil, nil
-		}})
-		if got := strings.Join(m.nestingArgs(), " "); got != want {
-			t.Errorf("help %q: got %q, want %q", help, got, want)
-		}
-	}
-}

@@ -1,5 +1,9 @@
 version: 2
 
+before:
+  hooks:
+    - make agent
+
 builds:
   - id: gocker
     main: .

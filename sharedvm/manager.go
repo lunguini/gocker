@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/lunguini/gocker/config"
@@ -27,9 +26,6 @@ type Manager struct {
 	config config.SharedVM
 	mounts map[string]string
 	name   string // VM container name
-
-	nestOnce sync.Once
-	nestArgs []string
 }
 
 func NewManager(apple engine.Runtime, cfg config.SharedVM) *Manager {
@@ -183,43 +179,14 @@ func (m *Manager) waitReady(ctx context.Context) error {
 	return errors.New("containerd inside the VM did not become ready")
 }
 
-// nestingArgs returns the create flags the VM needs to run containers of its
-// own. Apple's CLI confines container processes more tightly over time, and
-// rejects flags it does not know, so each one is only passed when `run --help`
-// (probed once per Manager) lists it:
-//   - 1.1.0 dropped to Docker's default capabilities; containerd needs all of
-//     them for overlayfs and bind mounts.
-//   - 1.2 made /proc/sys and others read-only and masked parts of /proc; the
-//     network setup of nested containers has to enable IP forwarding there.
-//
-// The VM itself remains the hardware isolation boundary.
-func (m *Manager) nestingArgs() []string {
-	m.nestOnce.Do(func() {
-		stdout, _, err := m.apple.Exec(context.Background(), "run", "--help")
-		if err != nil {
-			return
-		}
-		for _, f := range [][2]string{
-			{"--cap-add", "ALL"},
-			{"--read-only-path", "NONE"},
-			{"--masked-path", "NONE"},
-		} {
-			if strings.Contains(string(stdout), f[0]+" ") {
-				m.nestArgs = append(m.nestArgs, f[0], f[1])
-			}
-		}
-	})
-	return m.nestArgs
-}
-
 func (m *Manager) buildCreateArgsWith(mounts map[string]string, createID string) []string {
 	var args []string
 	args = append(args, "-d")
 	args = append(args, "--name", m.name)
 	args = append(args, "--label", createLabel+"="+createID)
-	args = append(args, m.nestingArgs()...)
+	args = append(args, engine.NestingArgs(context.Background(), m.apple)...)
 
-	memory := normalizeMemory(m.config.Memory)
+	memory := m.config.NormalizedMemory()
 	args = append(args, "-m", memory)
 
 	if m.config.CPUs > 0 {
@@ -583,27 +550,6 @@ func (m *Manager) syncMountsFromVM(ctx context.Context) {
 	if len(actual) > 0 {
 		m.mounts = actual
 	}
-}
-
-// normalizeMemory turns a user-supplied memory spec into something Apple's
-// container CLI understands. A bare integer (e.g. "4") is treated as bytes by
-// that CLI, which then fails with "minimum memory amount allowed is 200 MiB".
-// Users almost always mean gigabytes, so append G in that case. Empty or "0"
-// falls back to 4G.
-func normalizeMemory(mem string) string {
-	mem = strings.TrimSpace(mem)
-	if mem == "" || mem == "0" {
-		return "4G"
-	}
-	last := mem[len(mem)-1]
-	switch last {
-	case 'K', 'k', 'M', 'm', 'G', 'g', 'T', 't', 'P', 'p', 'B', 'b':
-		return mem
-	}
-	if _, err := strconv.Atoi(mem); err == nil {
-		return mem + "G"
-	}
-	return mem
 }
 
 func (m *Manager) updateState(status string) {

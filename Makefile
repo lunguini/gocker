@@ -3,12 +3,18 @@ VERSION := $(shell git describe --tags --always --dirty 2>/dev/null || echo "0.2
 LDFLAGS := -ldflags "-X main.version=$(VERSION)"
 DOCKER_REPO := docker.io/adyjay/gocker
 
-.PHONY: build build-linux install test test-integration test-all lint clean smoke benchmark e2e e2e-docker-api e2e-all compat-audit \
+.PHONY: agent build build-linux install test test-integration test-all lint clean smoke benchmark e2e e2e-docker-api e2e-all compat-audit \
 	template-build-claude template-push-claude \
 	template-build-base template-push-base \
 	template-build template-push
 
-build:
+# The helper that runs inside the VM, embedded in the gocker binary.
+agent:
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o enginevm/agent/vmagent ./vmagent
+	gzip -9nf enginevm/agent/vmagent
+	mv enginevm/agent/vmagent.gz enginevm/agent/vmagent-arm64.gz
+
+build: agent
 	go build $(LDFLAGS) -o $(BINARY) .
 
 build-linux:
