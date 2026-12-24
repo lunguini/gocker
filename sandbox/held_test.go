@@ -20,11 +20,10 @@ const imageJSON = `[{"variants":[
 // heldRuntime is a fake backend that records what it was asked to run.
 type heldRuntime struct {
 	*engine.MockRuntime
-	status  string
-	run     []string
-	envFile string
-	execs   [][]string
-	stops   int
+	status string
+	run    []string
+	execs  [][]string
+	stops  int
 }
 
 func newHeldRuntime() *heldRuntime {
@@ -36,14 +35,11 @@ func newHeldRuntime() *heldRuntime {
 			}
 			return []byte(`[{"status":"` + h.status + `"}]`), nil
 		},
-		ExecFunc: func(context.Context, ...string) ([]byte, []byte, error) { return []byte(imageJSON), nil, nil },
-		ContainerRunFunc: func(_ context.Context, args []string, _ bool) error {
-			h.run, h.status = args, "running"
-			if i := slices.Index(args, "--env-file"); i >= 0 {
-				data, _ := os.ReadFile(args[i+1])
-				h.envFile = string(data)
+		ExecFunc: func(_ context.Context, args ...string) ([]byte, []byte, error) {
+			if args[0] == "run" {
+				h.run, h.status = args, "running"
 			}
-			return nil
+			return []byte(imageJSON), nil, nil
 		},
 		ContainerExecFunc: func(_ context.Context, _ string, _ engine.ExecOptions, cmd []string) error {
 			h.execs = append(h.execs, cmd)
@@ -218,5 +214,19 @@ func TestDefaultName(t *testing.T) {
 	}
 	if got := DefaultName("claude", "/b/app"); got == "claude-app" || !strings.HasPrefix(got, "claude-app-") {
 		t.Errorf("other folder of the same name: got %q", got)
+	}
+}
+
+// Asking for a stricter policy than the sandbox has must not pass silently.
+func TestHeld_OtherPolicyIsRefused(t *testing.T) {
+	opts, rt := heldOpts(t), newHeldRuntime()
+	rt.status = "stopped"
+	_ = SaveState(&SandboxState{Name: "s", ContainerID: "s", Workspace: opts.Workspace, NetworkPolicy: "allow", Command: []string{"x"}})
+	opts.NetworkPolicy, opts.PolicySet = "deny", true
+	if err := (&Manager{eng: rt, held: true}).Run(context.Background(), opts); err == nil || !strings.Contains(err.Error(), "--network-policy allow") {
+		t.Errorf("got %v", err)
+	}
+	if len(rt.execs) > 0 {
+		t.Error("the agent was started anyway")
 	}
 }

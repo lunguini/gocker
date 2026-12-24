@@ -86,6 +86,7 @@ func newEngineDaemonCmd(cfg *config.Config, rt engine.Runtime) *cli.Command {
 				Usage:  "Show the state of the daemon and the VM",
 				Action: func(ctx context.Context, _ *cli.Command) error { return printEngineStatus(ctx, vm) },
 			},
+			newAutostartCmd(),
 			{
 				Name:  "vm",
 				Usage: "Manage the VM",

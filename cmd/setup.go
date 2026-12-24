@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/lunguini/gocker/cmd/setup"
+	"github.com/lunguini/gocker/config"
 	"github.com/lunguini/gocker/engine"
 	"github.com/urfave/cli/v3"
 )
@@ -58,12 +59,12 @@ func newSetupCmd(eng engine.Runtime) *cli.Command {
 			if cmd.Bool("update") {
 				return updateContainer(ctx, eng, cmd.Bool("yes"))
 			}
-			return runSetup(ctx, eng, cmd.Bool("yes"))
+			return runSetup(ctx, eng, cmd.Root().Version, cmd.Bool("yes"))
 		},
 	}
 }
 
-func runSetup(ctx context.Context, eng engine.Runtime, nonInteractive bool) error {
+func runSetup(ctx context.Context, eng engine.Runtime, version string, nonInteractive bool) error {
 	// Step 1: Check macOS version
 	fmt.Print("Checking macOS version... ")
 	verOut, err := exec.CommandContext(ctx, "sw_vers", "-productVersion").Output()
@@ -131,7 +132,17 @@ func runSetup(ctx context.Context, eng engine.Runtime, nonInteractive bool) erro
 		return fmt.Errorf("configuration wizard: %w", err)
 	}
 
-	// Step 7: Summary
+	// Step 7: Docker Engine
+	if cfg := config.Load(); cfg.UsesDockerEngine(cfg.Isolation) && !nonInteractive && setup.IsInteractive() {
+		if !autostartEnabled() && setup.Confirm("Start Docker Engine when you log in?", true) {
+			if err := enableAutostart(); err != nil {
+				fmt.Printf("Could not set that up: %v\n", err)
+			}
+		}
+		if err := ensureDocker(ctx, version); err != nil {
+			return err
+		}
+	}
 	fmt.Println("\nGocker is ready! Run 'gocker ps' to get started.")
 	return nil
 }

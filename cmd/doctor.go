@@ -13,6 +13,7 @@ import (
 
 	"github.com/lunguini/gocker/config"
 	"github.com/lunguini/gocker/engine"
+	"github.com/lunguini/gocker/enginevm"
 	"github.com/lunguini/gocker/internal/fsutil"
 	"github.com/urfave/cli/v3"
 )
@@ -136,6 +137,10 @@ func gatherDiagnostics(ctx context.Context) []diagCheck {
 		}
 	}
 
+	if cfg.UsesDockerEngine(cfg.Isolation) {
+		return append(checks, engineDiagnostics(ctx, cfg)...)
+	}
+
 	// Daemon socket/pid health. fsutil.HomeDir os.Exit(1)s if $HOME can't be
 	// resolved — acceptable here since doctor is only useful with a real home dir.
 	dir := filepath.Join(fsutil.HomeDir(), ".gocker")
@@ -146,5 +151,47 @@ func gatherDiagnostics(ctx context.Context) []diagCheck {
 		checks = append(checks, diagCheck{"Daemon socket", "not running (start with 'gocker daemon start')", statusWarn})
 	}
 
+	return checks
+}
+
+// engineDiagnostics checks Docker Engine mode without starting anything.
+func engineDiagnostics(ctx context.Context, cfg *config.Config) (checks []diagCheck) {
+	add := func(name, detail string, status checkStatus) {
+		checks = append(checks, diagCheck{name, detail, status})
+	}
+	st, err := enginevm.QueryStatus(ctx, socketPath())
+	switch {
+	case err != nil:
+		add("Docker Engine", "not running (starts with the first command)", statusWarn)
+	case st.Phase == enginevm.PhaseFailed:
+		add("Docker Engine", "failed: "+st.Detail, statusFail)
+	default:
+		add("Docker Engine", st.Phase, statusOK)
+	}
+	if rt, err := engine.DetectRuntime(cfg.RuntimeBinary()); err == nil {
+		vm := newEngineVM(cfg, rt)
+		if state, _, err := vm.Inspect(ctx); err != nil {
+			add("VM", err.Error(), statusFail)
+		} else if vm.Outdated(ctx) {
+			add("VM", "running with old settings; apply the new ones with 'gocker daemon restart --vm'", statusWarn)
+		} else {
+			add("VM", string(state), statusOK)
+		}
+	}
+	for _, dir := range cfg.SharedVM.WorkspaceDirs {
+		if _, err := os.Stat(dir); err != nil {
+			add("Shared folder", dir+" does not exist", statusWarn)
+		}
+	}
+	if cli := hostDockerCLI(); cli != "" {
+		add("docker CLI", cli, statusOK)
+	} else {
+		add("docker CLI", "none on this Mac; 'gocker <command>' uses the one in the VM", statusOK)
+	}
+	switch host := os.Getenv("DOCKER_HOST"); host {
+	case "", "unix://" + socketPath():
+	default:
+		add("DOCKER_HOST", host+" is not gocker, so plain 'docker' commands go elsewhere", statusWarn)
+	}
 	return checks
 }

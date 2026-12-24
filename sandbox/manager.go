@@ -56,6 +56,7 @@ type RunOptions struct {
 	ManagedSettings bool
 	Memory          string
 	CPUs            int
+	PolicySet       bool // NetworkPolicy was given explicitly
 }
 
 func NewManager(eng engine.Runtime) *Manager {
@@ -80,6 +81,9 @@ func (m *Manager) Run(ctx context.Context, opts RunOptions) error {
 	if loadErr == nil {
 		if existing.Workspace != opts.Workspace {
 			return fmt.Errorf("sandbox %q already exists for another workspace (%s); pass --name to create a second one", opts.Name, existing.Workspace)
+		}
+		if err := m.applyNetworkOptions(existing, opts); err != nil {
+			return err
 		}
 		switch status {
 		case "running":

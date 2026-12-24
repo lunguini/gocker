@@ -94,12 +94,12 @@ func (m *Manager) create(ctx context.Context, opts RunOptions, tmpl *AgentTempla
 	if err := SaveState(state); err != nil {
 		return fmt.Errorf("saving sandbox state: %w", err)
 	}
-	if err := m.eng.ContainerRun(ctx, args, false); err != nil {
+	if _, stderr, err := m.eng.Exec(ctx, append([]string{"run"}, args...)...); err != nil {
 		if status, serr := m.resolveStatus(ctx, opts.Name); serr == nil && status == "" {
 			_ = DeleteState(opts.Name)
 			_ = os.RemoveAll(filesDir(opts.Name))
 		}
-		return fmt.Errorf("creating the sandbox: %w", err)
+		return fmt.Errorf("creating the sandbox: %w: %s", err, strings.TrimSpace(string(stderr)))
 	}
 	if err := UpdateState(opts.Name, func(s *SandboxState) { s.Status = "running" }); err != nil {
 		return err
@@ -424,6 +424,23 @@ func (m *Manager) Allow(name string, hosts []string) error {
 			}
 		}
 	})
+}
+
+// applyNetworkOptions handles network options given for an existing sandbox.
+// The policy is fixed at creation; ignoring another one would leave the user
+// with less protection than asked for.
+func (m *Manager) applyNetworkOptions(s *SandboxState, opts RunOptions) error {
+	have := s.NetworkPolicy
+	if have == "" {
+		have = "allow"
+	}
+	if opts.PolicySet && opts.NetworkPolicy != have {
+		return fmt.Errorf("sandbox %q was created with --network-policy %s; remove it with 'gocker sandbox rm %s' or pass --name for a second one", s.Name, have, s.Name)
+	}
+	if len(opts.AllowedHosts) == 0 {
+		return nil
+	}
+	return m.Allow(s.Name, opts.AllowedHosts)
 }
 
 // NetworkLog returns what the guard allowed and denied.

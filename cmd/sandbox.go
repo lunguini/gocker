@@ -91,6 +91,7 @@ func newSandboxCmd(eng engine.Runtime) *cli.Command {
 						ManagedSettings: !cmd.Bool("no-managed-settings"),
 						Memory:          cmd.String("memory"),
 						CPUs:            cmd.Int("cpus"),
+						PolicySet:       cmd.IsSet("network-policy"),
 					}
 
 					return mgr.Run(ctx, opts)

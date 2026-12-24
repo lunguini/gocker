@@ -30,10 +30,12 @@ func RunWizard(ctx context.Context, opts Options) error {
 		fmt.Println("Configure gocker. Press Enter to accept the default, or type 'q' / 'quit' / Esc+Enter to cancel.")
 	}
 	existing := config.Load()
+	_, statErr := os.Stat(config.Path())
+	fresh := os.IsNotExist(statErr)
 
 	// Isolation.
 	defaultIso := existing.Isolation
-	if defaultIso == "" {
+	if fresh || defaultIso == "" {
 		defaultIso = IsolationShared // suggest shared for new users and CI
 	}
 	isolation := ChooseIsolation(interactive, defaultIso)
@@ -51,8 +53,12 @@ func RunWizard(ctx context.Context, opts Options) error {
 	// Persist config.
 	cfg := existing
 	cfg.Isolation = isolation
+	cfg.SharedVM.Engine = chooseEngine(interactive, fresh, isolation, existing.SharedVM.Engine)
 	cfg.SharedVM.CPUs = cpu
 	cfg.SharedVM.Memory = mem
+	if cfg.SharedVM.Engine == config.EngineDocker && cfg.SharedVM.Image == config.Defaults().SharedVM.Image {
+		cfg.SharedVM.Image = "" // belongs to the other engine
+	}
 	if err := config.Save(cfg); err != nil {
 		return fmt.Errorf("saving config: %w", err)
 	}
@@ -96,6 +102,26 @@ func RunWizard(ctx context.Context, opts Options) error {
 	}
 
 	return nil
+}
+
+// chooseEngine picks Docker Engine for new setups. An existing one keeps what
+// it has unless the user agrees, because images and volumes do not move over.
+func chooseEngine(interactive, fresh bool, isolation, current string) string {
+	if isolation == IsolationFull || current != "" {
+		return current
+	}
+	if fresh {
+		return config.EngineDocker
+	}
+	if !interactive {
+		return current
+	}
+	fmt.Println("\nThe shared VM can now run Docker Engine itself: all docker, compose and buildx features, ports on localhost.")
+	fmt.Println("Images and volumes in your current shared VM are not copied. They stay there, and 'sharedVM.engine: nerdctl' brings them back.")
+	if Confirm("Switch to Docker Engine?", true) {
+		return config.EngineDocker
+	}
+	return config.EngineNerdctl
 }
 
 func promptResources(defCPU int, defMem string) (int, string) {
